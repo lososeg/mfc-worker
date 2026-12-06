@@ -1,0 +1,10 @@
+[package]
+name = "mfc-pool-protocol"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
