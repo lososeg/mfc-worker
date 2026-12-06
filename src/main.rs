@@ -8,12 +8,14 @@ use mfc_pool_protocol::{
 };
 use tokio_tungstenite::{
     connect_async,
-    tungstenite::{Message, client::IntoClientRequest, http::header},
+    tungstenite::{Message, client::IntoClientRequest},
 };
 
 mod mining;
 
 use mining::MiningJob;
+
+const PAYOUT_ADDRESS_HEADER: &str = "x-payout-address";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -21,15 +23,13 @@ async fn main() -> Result<()> {
 
     let url = env::var("MFC_POOL_URL").unwrap_or_else(|_| format!("ws://127.0.0.1:8080{WORK_PATH}"));
     let worker = env::var("MFC_WORKER_NAME").context("set MFC_WORKER_NAME")?;
-    let token = env::var("MFC_WORKER_TOKEN").context("set MFC_WORKER_TOKEN")?;
+    let payout = env::var("MFC_PAYOUT_ADDRESS").context("set MFC_PAYOUT_ADDRESS to your public MFChain address")?;
     let threads: NonZeroUsize = env::var("MFC_WORKER_THREADS")
         .unwrap_or_else(|_| "1".into())
         .parse()
         .context("MFC_WORKER_THREADS must be a positive integer")?;
     let mut request = url.into_client_request().context("invalid pool WebSocket URL")?;
-    let mut authorization = format!("Bearer {token}").parse::<header::HeaderValue>()?;
-    authorization.set_sensitive(true);
-    request.headers_mut().insert(header::AUTHORIZATION, authorization);
+    request.headers_mut().insert(PAYOUT_ADDRESS_HEADER, payout.parse()?);
     request.headers_mut().insert(WORKER_HEADER, worker.parse()?);
 
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), connect_async(request))

@@ -6,5 +6,5 @@ services:
     environment:
       MFC_POOL_URL: "${MFC_POOL_URL:?Set MFC_POOL_URL to the pool WebSocket endpoint}"
       MFC_WORKER_NAME: "${MFC_WORKER_NAME:?Set MFC_WORKER_NAME to the registered worker name}"
-      MFC_WORKER_TOKEN: "${MFC_WORKER_TOKEN:?Set MFC_WORKER_TOKEN to the token issued by the pool}"
+      MFC_PAYOUT_ADDRESS: "${MFC_PAYOUT_ADDRESS:?Set MFC_PAYOUT_ADDRESS to your public MFChain address}"
       MFC_WORKER_THREADS: "${MFC_WORKER_THREADS:-1}"

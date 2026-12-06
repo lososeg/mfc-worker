@@ -2,7 +2,7 @@
 
 Rust-клиент для майнинг-пулов MFChain, поддерживающих протокол `mfc-pool`. Воркер получает задания по WebSocket, перебирает `nonce` на CPU и отправляет найденные шары. При смене задания воркер прекращает старый поиск по завершении текущей пачки вычислений.
 
-Репозиторий содержит исходники клиента и протокола. Для подключения нужны адрес работающего пула, имя воркера и токен от оператора.
+Репозиторий содержит исходники клиента и протокола. Для подключения нужны адрес работающего пула, имя воркера и публичный адрес MFChain для учёта шар. Поддерживаются `mfcx1…`, `tmfcx1…` и 32-байтовый `AccountId` в формате `0x…`.
 
 ## Запуск в Docker
 
@@ -11,7 +11,7 @@ Rust-клиент для майнинг-пулов MFChain, поддержива
 ```powershell
 $env:MFC_POOL_URL = 'ws://<адрес-пула>:8080/v1/work'
 $env:MFC_WORKER_NAME = 'worker-1'
-$env:MFC_WORKER_TOKEN = '<токен от оператора пула>'
+$env:MFC_PAYOUT_ADDRESS = '<публичный адрес MFChain>'
 docker compose up --build
 ```
 
@@ -24,7 +24,7 @@ docker compose up --build
 ```powershell
 $env:MFC_POOL_URL = 'ws://pool:8080/v1/work'
 docker build -t mfc-worker:local .
-docker run --rm --network mfc-pool_default --env MFC_POOL_URL --env MFC_WORKER_NAME --env MFC_WORKER_TOKEN mfc-worker:local
+docker run --rm --network mfc-pool_default --env MFC_POOL_URL --env MFC_WORKER_NAME --env MFC_PAYOUT_ADDRESS mfc-worker:local
 ```
 
 ## Запуск на Windows через Cargo
@@ -36,7 +36,7 @@ docker run --rm --network mfc-pool_default --env MFC_POOL_URL --env MFC_WORKER_N
 ```powershell
 $env:MFC_POOL_URL = 'ws://127.0.0.1:8080/v1/work'
 $env:MFC_WORKER_NAME = 'worker-1'
-$env:MFC_WORKER_TOKEN = '<токен от оператора пула>'
+$env:MFC_PAYOUT_ADDRESS = '<публичный адрес MFChain>'
 cargo run --bin mfc-worker
 ```
 
@@ -46,7 +46,7 @@ cargo run --bin mfc-worker
 
 В `protocol/` находится отдельный Cargo-пакет `mfc-pool-protocol` с типами сообщений, общими для пула и воркеров.
 
-- Подключение к `/v1/work` передаёт `X-Worker-Name` и `Authorization: Bearer …`.
+- Подключение к `/v1/work` передаёт `X-Worker-Name` и `X-Payout-Address`. Сессия использует этот адрес для всех своих шар.
 - В сообщении `job` сервер передаёт `jobId`, шаблон с `preHash` и сетевым порогом `target`, порог шар `shareTarget` и включительный диапазон `nonce`. Границы диапазона передаются десятичными строками.
 - Воркер считает `SHA-256(preHash || nonce_le64)`. Для хеша не выше `shareTarget` он отправляет `submit_share` с `jobId` и десятичной строкой `nonce`. Сервер возвращает `share_result`.
 - Сообщение `idle` отзывает текущее задание. После исчерпания диапазона воркер запрашивает следующий через `next_range` с текущим `jobId`.
