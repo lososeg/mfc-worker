@@ -4,27 +4,35 @@ Rust-клиент для майнинг-пулов MFChain, поддержива
 
 Репозиторий содержит исходники клиента и протокола. Для подключения нужны адрес работающего пула, имя воркера и публичный адрес MFChain для учёта шар. Поддерживаются `mfcx1…`, `tmfcx1…` и 32-байтовый `AccountId` в формате `0x…`.
 
+## Готовый exe для Windows x64
+
+Войди в GitHub и открой [Actions → Build Windows x64](https://github.com/lososeg/mfc-worker/actions/workflows/windows-x64.yml). Выбери последний успешный прогон ветки `master` и скачай `mfc-worker.exe` из раздела **Artifacts**. Для запуска готового файла Rust и Docker не нужны.
+
+Открой PowerShell в папке со скачанным файлом и задай параметры подключения:
+
+```powershell
+.\mfc-worker.exe -pool 'ws://127.0.0.1:8080/v1/work' -name worker-1 -wallet '<публичный адрес MFChain>' -threads 2
+```
+
+`-name` и `-wallet` обязательны. По умолчанию `-pool` указывает на `ws://127.0.0.1:8080/v1/work`, а `-threads` равен `1`. Адрес по умолчанию подходит для локального пула или SSH-туннеля. Для справки запусти `mfc-worker.exe -help`.
+
 ## Запуск в Docker
 
 В PowerShell из каталога `mfc-worker` задай параметры подключения и запусти контейнер:
 
 ```powershell
-$env:MFC_POOL_URL = 'ws://<адрес-пула>:8080/v1/work'
-$env:MFC_WORKER_NAME = 'worker-1'
-$env:MFC_PAYOUT_ADDRESS = '<публичный адрес MFChain>'
-docker compose up --build
+docker compose run --rm --build worker -pool 'ws://<адрес-пула>:8080/v1/work' -name worker-1 -wallet '<публичный адрес MFChain>'
 ```
 
-Все три переменные обязательны. Они передаются контейнеру при запуске. Rust на хосте для Docker-сборки не нужен. Адрес пула должен быть доступен из контейнера. Воркеры устанавливают исходящее WebSocket-соединение, поэтому открывать входящие порты для контейнера не нужно.
+Rust на хосте для Docker-сборки не нужен. Адрес пула должен быть доступен из контейнера. Воркеры устанавливают исходящее WebSocket-соединение, поэтому открывать входящие порты для контейнера не нужно.
 
-`MFC_WORKER_THREADS` задаёт число потоков хеширования. По умолчанию используется один поток. Принятые шары отображаются в журнале воркера как `Share accepted`.
+Принятые шары отображаются в журнале воркера как `Share accepted`.
 
 Если пул уже запущен нашим `compose.yaml` на той же машине с именем проекта `mfc-pool`, воркер может подключиться к нему по имени сервиса во внутренней сети Docker:
 
 ```powershell
-$env:MFC_POOL_URL = 'ws://pool:8080/v1/work'
 docker build -t mfc-worker:local .
-docker run --rm --network mfc-pool_default --env MFC_POOL_URL --env MFC_WORKER_NAME --env MFC_PAYOUT_ADDRESS mfc-worker:local
+docker run --rm --network mfc-pool_default mfc-worker:local -pool 'ws://pool:8080/v1/work' -name worker-1 -wallet '<публичный адрес MFChain>'
 ```
 
 ## Запуск на Windows через Cargo
@@ -34,10 +42,7 @@ docker run --rm --network mfc-pool_default --env MFC_POOL_URL --env MFC_WORKER_N
 Из каталога репозитория выполни в PowerShell:
 
 ```powershell
-$env:MFC_POOL_URL = 'ws://127.0.0.1:8080/v1/work'
-$env:MFC_WORKER_NAME = 'worker-1'
-$env:MFC_PAYOUT_ADDRESS = '<публичный адрес MFChain>'
-cargo run --bin mfc-worker
+cargo run --bin mfc-worker -- -pool 'ws://127.0.0.1:8080/v1/work' -name worker-1 -wallet '<публичный адрес MFChain>'
 ```
 
 Адрес в примере предназначен для локального пула. Текущий клиент использует `ws://` для локальной проверки и доверенных частных сетей.

@@ -3,8 +3,3 @@ services:
     image: mfc-worker:local
     build:
       context: .
-    environment:
-      MFC_POOL_URL: "${MFC_POOL_URL:?Set MFC_POOL_URL to the pool WebSocket endpoint}"
-      MFC_WORKER_NAME: "${MFC_WORKER_NAME:?Set MFC_WORKER_NAME to the registered worker name}"
-      MFC_PAYOUT_ADDRESS: "${MFC_PAYOUT_ADDRESS:?Set MFC_PAYOUT_ADDRESS to your public MFChain address}"
-      MFC_WORKER_THREADS: "${MFC_WORKER_THREADS:-1}"

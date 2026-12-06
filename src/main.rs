@@ -1,9 +1,9 @@
-use std::{env, future::pending, num::NonZeroUsize, time::Duration};
+use std::{env, future::pending, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use mfc_pool_protocol::{
-    Rejection, ServerMessage, ShareOutcome, WORK_PATH, WORKER_HEADER, WorkerMessage,
+    Rejection, ServerMessage, ShareOutcome, WORKER_HEADER, WorkerMessage,
     pow::decode_hash,
 };
 use tokio_tungstenite::{
@@ -11,6 +11,7 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
+mod args;
 mod mining;
 
 use mining::MiningJob;
@@ -19,18 +20,27 @@ const PAYOUT_ADDRESS_HEADER: &str = "x-payout-address";
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let Some(args::Arguments {
+        pool,
+        name: worker,
+        wallet,
+        threads,
+    }) = args::Arguments::parse(env::args().skip(1)).context("Run mfc-worker -help for usage")?
+    else {
+        print!("{}", args::HELP);
+        return Ok(());
+    };
     tracing_subscriber::fmt::init();
 
-    let url = env::var("MFC_POOL_URL").unwrap_or_else(|_| format!("ws://127.0.0.1:8080{WORK_PATH}"));
-    let worker = env::var("MFC_WORKER_NAME").context("set MFC_WORKER_NAME")?;
-    let payout = env::var("MFC_PAYOUT_ADDRESS").context("set MFC_PAYOUT_ADDRESS to your public MFChain address")?;
-    let threads: NonZeroUsize = env::var("MFC_WORKER_THREADS")
-        .unwrap_or_else(|_| "1".into())
-        .parse()
-        .context("MFC_WORKER_THREADS must be a positive integer")?;
-    let mut request = url.into_client_request().context("invalid pool WebSocket URL")?;
-    request.headers_mut().insert(PAYOUT_ADDRESS_HEADER, payout.parse()?);
-    request.headers_mut().insert(WORKER_HEADER, worker.parse()?);
+    let mut request = pool.into_client_request().context("invalid -pool WebSocket URL")?;
+    request.headers_mut().insert(
+        PAYOUT_ADDRESS_HEADER,
+        wallet.parse().context("invalid -wallet header value")?,
+    );
+    request.headers_mut().insert(
+        WORKER_HEADER,
+        worker.parse().context("invalid -name header value")?,
+    );
 
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), connect_async(request))
         .await?
