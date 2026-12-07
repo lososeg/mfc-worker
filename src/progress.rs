@@ -2,6 +2,8 @@ use std::io::{self, Write};
 
 use mfc_pool_protocol::{Rejection, ShareOutcome};
 
+use crate::mining::Measurements;
+
 pub struct Progress<W: Write> {
     output: W,
     interactive: bool,
@@ -10,12 +12,13 @@ pub struct Progress<W: Write> {
 
 struct JobProgress {
     id: u64,
-    parent: String,
+    block_height: Option<u32>,
     found: u64,
     accepted: u64,
     block_candidates: u64,
     rejected: u64,
     last_rejection: Option<Rejection>,
+    measurements: Option<Measurements>,
 }
 
 impl<W: Write> Progress<W> {
@@ -27,26 +30,18 @@ impl<W: Write> Progress<W> {
         }
     }
 
-    pub fn start(&mut self, id: u64, parent_hash: &str) -> io::Result<()> {
+    pub fn start(&mut self, id: u64, block_height: Option<u32>) -> io::Result<()> {
         self.finish()?;
-        let parent = parent_hash
-            .get(..10)
-            .filter(|prefix| {
-                prefix
-                    .strip_prefix("0x")
-                    .is_some_and(|hash| hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            })
-            .unwrap_or("?")
-            .to_owned();
 
         let job = JobProgress {
             id,
-            parent,
+            block_height,
             found: 0,
             accepted: 0,
             block_candidates: 0,
             rejected: 0,
             last_rejection: None,
+            measurements: None,
         };
         if self.interactive {
             job.write_line(&mut self.output)?;
@@ -87,12 +82,36 @@ impl<W: Write> Progress<W> {
         }
     }
 
+    pub fn record_measurements(&mut self, measurements: Measurements) {
+        if let Some(job) = &mut self.job {
+            job.measurements = Some(measurements);
+        }
+    }
+
     pub fn finish(&mut self) -> io::Result<()> {
         let Some(job) = self.job.take() else {
             return Ok(());
         };
         if !self.interactive {
             job.write_line(&mut self.output)?;
+        }
+        if let Some(measurements) = job.measurements {
+            let seconds = measurements.elapsed.as_secs_f64();
+            let rate = if seconds > 0.0 {
+                measurements.hashes as f64 / seconds
+            } else {
+                0.0
+            };
+            let (value, unit) = if rate >= 1e9 {
+                (rate / 1e9, "GH/s")
+            } else if rate >= 1e6 {
+                (rate / 1e6, "MH/s")
+            } else if rate >= 1e3 {
+                (rate / 1e3, "kH/s")
+            } else {
+                (rate, "H/s")
+            };
+            write!(self.output, " | Хешрейт: {value:.2} {unit}")?;
         }
         write!(self.output, " | Принято: {}", job.accepted)?;
         if job.block_candidates > 0 {
@@ -114,16 +133,19 @@ impl<W: Write> Drop for Progress<W> {
 
 impl JobProgress {
     fn write_line(&self, output: &mut impl Write) -> io::Result<()> {
-        write!(
-            output,
-            "Задание #{} | После блока {} | Найдено шар: {}",
-            self.id, self.parent, self.found,
-        )
+        if let Some(height) = self.block_height {
+            write!(output, "Блок #{height} | ")?;
+        } else {
+            write!(output, "Блок ? | ")?;
+        }
+        write!(output, "Найдено шар: {}", self.found)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -131,21 +153,23 @@ mod tests {
         let mut output = Vec::new();
         {
             let mut progress = Progress::new(&mut output, true);
-            progress.start(1, "0x1234567890").unwrap();
+            progress.start(1, Some(123)).unwrap();
             progress.found_share().unwrap();
             progress.record_result(1, ShareOutcome::Accepted { meets_network_target: false });
-            progress.start(2, "0xabcdef0123").unwrap();
+            progress.record_measurements(Measurements { hashes: 2_500_000, elapsed: Duration::from_secs(2) });
+            progress.start(2, Some(124)).unwrap();
             progress.found_share().unwrap();
             progress.record_result(1, ShareOutcome::Rejected { reason: Rejection::StaleJob });
+            progress.record_measurements(Measurements { hashes: 100, elapsed: Duration::from_secs(2) });
         }
 
         assert_eq!(
             String::from_utf8(output).unwrap(),
             concat!(
-                "Задание #1 | После блока 0x12345678 | Найдено шар: 0",
-                "\rЗадание #1 | После блока 0x12345678 | Найдено шар: 1 | Принято: 1\n",
-                "Задание #2 | После блока 0xabcdef01 | Найдено шар: 0",
-                "\rЗадание #2 | После блока 0xabcdef01 | Найдено шар: 1 | Принято: 0\n",
+                "Блок #123 | Найдено шар: 0",
+                "\rБлок #123 | Найдено шар: 1 | Хешрейт: 1.25 MH/s | Принято: 1\n",
+                "Блок #124 | Найдено шар: 0",
+                "\rБлок #124 | Найдено шар: 1 | Хешрейт: 50.00 H/s | Принято: 0\n",
             ),
         );
     }
@@ -155,17 +179,18 @@ mod tests {
         let mut output = Vec::new();
         {
             let mut progress = Progress::new(&mut output, false);
-            progress.start(1, "0x1234567890").unwrap();
+            progress.start(1, None).unwrap();
             progress.found_share().unwrap();
             progress.found_share().unwrap();
             progress.record_result(1, ShareOutcome::Accepted { meets_network_target: true });
             progress.record_result(1, ShareOutcome::Rejected { reason: Rejection::Duplicate });
+            progress.record_measurements(Measurements { hashes: 2400, elapsed: Duration::from_secs(2) });
             progress.finish().unwrap();
         }
 
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "Задание #1 | После блока 0x12345678 | Найдено шар: 2 | Принято: 1 | Кандидатов в блок: 1 | Отклонено: 1 (Duplicate)\n",
+            "Блок ? | Найдено шар: 2 | Хешрейт: 1.20 kH/s | Принято: 1 | Кандидатов в блок: 1 | Отклонено: 1 (Duplicate)\n",
         );
     }
 }

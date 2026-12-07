@@ -29,6 +29,8 @@ pub struct NonceRange {
 pub enum ServerMessage {
     Job {
         job_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_height: Option<u32>,
         template: Template,
         nonce: NonceRange,
         share_target: String,

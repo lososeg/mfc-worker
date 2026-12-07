@@ -1,8 +1,8 @@
 use std::{
     env,
     future::pending,
-    io::{self, IsTerminal},
-    time::Duration,
+    io::{self, IsTerminal, Write},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -57,51 +57,69 @@ async fn main() -> Result<()> {
     let interactive = stdout.is_terminal();
     let mut progress = Progress::new(stdout, interactive);
     let mut active = None;
-    loop {
-        tokio::select! {
-            biased;
-            message = socket.next() => match message.transpose()? {
-                Some(Message::Text(text)) => match serde_json::from_str::<ServerMessage>(&text)? {
-                    ServerMessage::Job { job_id, template, nonce, share_target } => {
-                        drop(active.take());
-                        let start: u64 = nonce.start.parse().context("invalid range start")?;
-                        let end: u64 = nonce.end_inclusive.parse().context("invalid range end")?;
-                        ensure!(start <= end, "pool returned an empty nonce range");
-                        active = Some(MiningJob::start(
-                            job_id, decode_hash(&template.pre_hash)?, decode_hash(&share_target)?,
-                            start..=end, threads,
-                        ));
-                        progress.start(job_id, &template.best_hash)?;
-                    }
-                    ServerMessage::Idle => {
-                        active = None;
-                        progress.finish()?;
-                        tracing::info!("Waiting for an active template");
-                    }
-                    ServerMessage::ShareResult { job_id, outcome, .. } => {
-                        progress.record_result(job_id, outcome);
-                    }
+    let session: Result<()> = async {
+        loop {
+            tokio::select! {
+                biased;
+                message = socket.next() => match message.transpose()? {
+                    Some(Message::Text(text)) => match serde_json::from_str::<ServerMessage>(&text)? {
+                        ServerMessage::Job { job_id, block_height, template, nonce, share_target } => {
+                            let received_at = Instant::now();
+                            finish_active_job(&mut active, &mut progress).await?;
+                            let start: u64 = nonce.start.parse().context("invalid range start")?;
+                            let end: u64 = nonce.end_inclusive.parse().context("invalid range end")?;
+                            ensure!(start <= end, "pool returned an empty nonce range");
+                            active = Some(MiningJob::start(
+                                job_id, decode_hash(&template.pre_hash)?, decode_hash(&share_target)?,
+                                start..=end, threads, received_at,
+                            ));
+                            progress.start(job_id, block_height)?;
+                        }
+                        ServerMessage::Idle => {
+                            finish_active_job(&mut active, &mut progress).await?;
+                            progress.finish()?;
+                            tracing::info!("Waiting for an active template");
+                        }
+                        ServerMessage::ShareResult { job_id, outcome, .. } => {
+                            progress.record_result(job_id, outcome);
+                        }
+                    },
+                    Some(Message::Close(_)) | None => break,
+                    Some(_) => {}
                 },
-                Some(Message::Close(_)) | None => break,
-                Some(_) => {}
-            },
-            (job_id, share) = next_share(&mut active) => {
-                let message = match share {
-                    Some(nonce) => {
-                        progress.found_share()?;
-                        WorkerMessage::SubmitShare { job_id, nonce: nonce.to_string() }
-                    }
-                    None => {
-                        active = None;
-                        WorkerMessage::NextRange { job_id }
-                    }
-                };
-                let message = Message::Text(serde_json::to_string(&message)?.into());
-                tokio::time::timeout(Duration::from_secs(5), socket.send(message)).await??;
+                (job_id, share) = next_share(&mut active) => {
+                    let message = match share {
+                        Some(nonce) => {
+                            progress.found_share()?;
+                            WorkerMessage::SubmitShare { job_id, nonce: nonce.to_string() }
+                        }
+                        None => {
+                            finish_active_job(&mut active, &mut progress).await?;
+                            WorkerMessage::NextRange { job_id }
+                        }
+                    };
+                    let message = Message::Text(serde_json::to_string(&message)?.into());
+                    tokio::time::timeout(Duration::from_secs(5), socket.send(message)).await??;
+                }
             }
         }
+        Ok(())
+    }.await;
+    let mining_result = finish_active_job(&mut active, &mut progress).await;
+    let output_result = progress.finish();
+    session?;
+    mining_result?;
+    output_result.context("could not write final job progress")
+}
+
+async fn finish_active_job(
+    active: &mut Option<MiningJob>,
+    progress: &mut Progress<impl Write>,
+) -> Result<()> {
+    if let Some(job) = active.take() {
+        let measurements = job.finish().await.context("mining thread failed")?;
+        progress.record_measurements(measurements);
     }
-    progress.finish()?;
     Ok(())
 }
 
