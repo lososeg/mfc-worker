@@ -1,9 +1,14 @@
-use std::{env, future::pending, time::Duration};
+use std::{
+    env,
+    future::pending,
+    io::{self, IsTerminal},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use mfc_pool_protocol::{
-    Rejection, ServerMessage, ShareOutcome, WORKER_HEADER, WorkerMessage,
+    ServerMessage, WORKER_HEADER, WorkerMessage,
     pow::decode_hash,
 };
 use tokio_tungstenite::{
@@ -13,8 +18,10 @@ use tokio_tungstenite::{
 
 mod args;
 mod mining;
+mod progress;
 
 use mining::MiningJob;
+use progress::Progress;
 
 const PAYOUT_ADDRESS_HEADER: &str = "x-payout-address";
 
@@ -46,6 +53,9 @@ async fn main() -> Result<()> {
         .await?
         .context("could not connect to the pool")?;
     tracing::info!(worker, threads = threads.get(), "Connected to pool");
+    let stdout = io::stdout();
+    let interactive = stdout.is_terminal();
+    let mut progress = Progress::new(stdout, interactive);
     let mut active = None;
     loop {
         tokio::select! {
@@ -61,30 +71,26 @@ async fn main() -> Result<()> {
                             job_id, decode_hash(&template.pre_hash)?, decode_hash(&share_target)?,
                             start..=end, threads,
                         ));
-                        tracing::info!(job_id, start, end, "Mining job");
+                        progress.start(job_id, &template.best_hash)?;
                     }
                     ServerMessage::Idle => {
                         active = None;
+                        progress.finish()?;
                         tracing::info!("Waiting for an active template");
                     }
-                    ServerMessage::ShareResult { job_id, nonce, outcome } => match outcome {
-                        ShareOutcome::Accepted { meets_network_target } => {
-                            tracing::info!(job_id, %nonce, meets_network_target, "Share accepted");
-                        }
-                        ShareOutcome::Rejected { reason: Rejection::StaleJob } => {
-                            tracing::debug!(job_id, %nonce, "Share arrived after the job expired");
-                        }
-                        ShareOutcome::Rejected { reason } => {
-                            tracing::warn!(job_id, %nonce, ?reason, "Share rejected");
-                        }
-                    },
+                    ServerMessage::ShareResult { job_id, outcome, .. } => {
+                        progress.record_result(job_id, outcome);
+                    }
                 },
                 Some(Message::Close(_)) | None => break,
                 Some(_) => {}
             },
             (job_id, share) = next_share(&mut active) => {
                 let message = match share {
-                    Some(nonce) => WorkerMessage::SubmitShare { job_id, nonce: nonce.to_string() },
+                    Some(nonce) => {
+                        progress.found_share()?;
+                        WorkerMessage::SubmitShare { job_id, nonce: nonce.to_string() }
+                    }
                     None => {
                         active = None;
                         WorkerMessage::NextRange { job_id }
@@ -95,6 +101,7 @@ async fn main() -> Result<()> {
             }
         }
     }
+    progress.finish()?;
     Ok(())
 }
 
