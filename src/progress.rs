@@ -113,7 +113,8 @@ impl<W: Write> Progress<W> {
             } else {
                 (rate, "H/s")
             };
-            write!(self.output, " | Обработано nonce: {} | Хешрейт: {value:.2} {unit}", measurements.hashes)?;
+            let processed = compact_count(u128::from(measurements.hashes));
+            write!(self.output, " | Обработано nonce: {processed} | Хешрейт: {value:.2} {unit}")?;
         }
         write!(self.output, " | Принято: {}", job.accepted)?;
         if job.block_candidates > 0 {
@@ -194,7 +195,7 @@ mod tests {
             String::from_utf8(output).unwrap(),
             concat!(
                 "Блок #123 | Nonce: 4M | Найдено шар: 0",
-                "\rБлок #123 | Nonce: 4M | Найдено шар: 1 | Обработано nonce: 2500000 | Хешрейт: 1.25 MH/s | Принято: 1\n",
+                "\rБлок #123 | Nonce: 4M | Найдено шар: 1 | Обработано nonce: 2.5M | Хешрейт: 1.25 MH/s | Принято: 1\n",
                 "Блок #124 | Nonce: 100 | Найдено шар: 0",
                 "\rБлок #124 | Nonce: 100 | Найдено шар: 1 | Обработано nonce: 100 | Хешрейт: 50.00 H/s | Принято: 0\n",
             ),
@@ -217,7 +218,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "Блок #123 | Nonce: 10K | Найдено шар: 2 | Обработано nonce: 2400 | Хешрейт: 1.20 kH/s | Принято: 1 | Кандидатов в блок: 1 | Отклонено: 1 (Duplicate)\n",
+            "Блок #123 | Nonce: 10K | Найдено шар: 2 | Обработано nonce: 2.4K | Хешрейт: 1.20 kH/s | Принято: 1 | Кандидатов в блок: 1 | Отклонено: 1 (Duplicate)\n",
         );
     }
 }
