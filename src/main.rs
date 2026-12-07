@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use futures_util::{SinkExt, StreamExt};
 use mfc_pool_protocol::{
-    ServerMessage, WORKER_HEADER, WorkerMessage,
+    ServerMessage, WORKER_HEADER, WORK_SUBPROTOCOL, WorkerMessage,
     pow::decode_hash,
 };
 use tokio::{
@@ -21,7 +21,7 @@ use tokio_tungstenite::{
     tungstenite::{
         Error as WebSocketError, Message,
         client::IntoClientRequest,
-        http::{HeaderMap, Uri},
+        http::{HeaderMap, HeaderValue, Uri, header::SEC_WEBSOCKET_PROTOCOL},
     },
 };
 
@@ -106,10 +106,15 @@ fn retry_delay(queued_retries: u8) -> Duration {
 async fn connect_pool(uri: &Uri, headers: &HeaderMap) -> Result<PoolSocket> {
     let mut request = uri.into_client_request().context("invalid -pool WebSocket URL")?;
     request.headers_mut().extend(headers.clone());
-    let (socket, _) = timeout(SOCKET_TIMEOUT, connect_async(request))
+    request.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(WORK_SUBPROTOCOL));
+    let (socket, response) = timeout(SOCKET_TIMEOUT, connect_async(request))
         .await
         .context("pool connection timed out")?
         .context("could not connect to the pool")?;
+    ensure!(
+        response.headers().get(SEC_WEBSOCKET_PROTOCOL).is_some_and(|value| value == WORK_SUBPROTOCOL),
+        "pool did not negotiate {WORK_SUBPROTOCOL}",
+    );
     Ok(socket)
 }
 
@@ -130,18 +135,23 @@ async fn run_session(
                     Some(Message::Text(text)) => match serde_json::from_str::<ServerMessage>(&text)? {
                         ServerMessage::Job { job_id, block_height, template, nonce, share_target } => {
                             let received_at = StdInstant::now();
-                            finish_active_job(&mut active, progress).await?;
+                            if let Some(stats) = finish_active_job(&mut active, progress).await? {
+                                send_worker_message(&mut socket, stats).await?;
+                            }
                             let start: u64 = nonce.start.parse().context("invalid range start")?;
                             let end: u64 = nonce.end_inclusive.parse().context("invalid range end")?;
                             ensure!(start <= end, "pool returned an empty nonce range");
+                            let nonce_count = u128::from(end) - u128::from(start) + 1;
                             active = Some(MiningJob::start(
                                 job_id, decode_hash(&template.pre_hash)?, decode_hash(&share_target)?,
                                 start..=end, threads, received_at,
                             ));
-                            progress.start(job_id, block_height)?;
+                            progress.start(job_id, block_height, nonce_count)?;
                         }
                         ServerMessage::Idle => {
-                            finish_active_job(&mut active, progress).await?;
+                            if let Some(stats) = finish_active_job(&mut active, progress).await? {
+                                send_worker_message(&mut socket, stats).await?;
+                            }
                             progress.finish()?;
                             tracing::info!("Waiting for an active template");
                         }
@@ -169,12 +179,13 @@ async fn run_session(
                             WorkerMessage::SubmitShare { job_id, nonce: nonce.to_string() }
                         }
                         None => {
-                            finish_active_job(&mut active, progress).await?;
+                            if let Some(stats) = finish_active_job(&mut active, progress).await? {
+                                send_worker_message(&mut socket, stats).await?;
+                            }
                             WorkerMessage::NextRange { job_id }
                         }
                     };
-                    let message = Message::Text(serde_json::to_string(&message)?.into());
-                    timeout(SOCKET_TIMEOUT, socket.send(message)).await??;
+                    send_worker_message(&mut socket, message).await?;
                 }
             }
         }
@@ -194,11 +205,24 @@ async fn run_session(
 async fn finish_active_job(
     active: &mut Option<MiningJob>,
     progress: &mut Progress<impl Write>,
-) -> Result<()> {
+) -> Result<Option<WorkerMessage>> {
     if let Some(job) = active.take() {
+        let job_id = job.id;
         let measurements = job.finish().await.context("mining thread failed")?;
+        let stats = WorkerMessage::JobStats {
+            job_id,
+            hashes: measurements.hashes,
+            elapsed_ms: u64::try_from(measurements.elapsed.as_millis()).unwrap_or(u64::MAX).max(1),
+        };
         progress.record_measurements(measurements);
+        return Ok(Some(stats));
     }
+    Ok(None)
+}
+
+async fn send_worker_message(socket: &mut PoolSocket, message: WorkerMessage) -> Result<()> {
+    let message = Message::Text(serde_json::to_string(&message)?.into());
+    timeout(SOCKET_TIMEOUT, socket.send(message)).await??;
     Ok(())
 }
 
@@ -212,7 +236,10 @@ async fn next_share(active: &mut Option<MiningJob>) -> (u64, Option<u64>) {
 #[cfg(test)]
 mod tests {
     use tokio::net::TcpListener;
-    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::{
+        accept_hdr_async,
+        tungstenite::handshake::server::{Request, Response},
+    };
 
     use super::*;
 
@@ -229,7 +256,7 @@ mod tests {
         let server = tokio::spawn(async move {
             for graceful in [true, false] {
                 let (tcp, _) = listener.accept().await.unwrap();
-                let mut socket = accept_async(tcp).await.unwrap();
+                let mut socket = accept_worker(tcp).await;
                 if graceful {
                     socket.send(Message::Close(None)).await.unwrap();
                 }
@@ -245,5 +272,55 @@ mod tests {
                 .expect("socket failure should allow another attempt");
         }
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reports_exhausted_and_replaced_jobs_even_when_no_shares_are_found() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("ws://{}/v1/work", listener.local_addr().unwrap()).parse().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = accept_worker(tcp).await;
+            socket.send(mock_job(1, "9")).await.unwrap();
+            assert!(matches!(receive_worker(&mut socket).await,
+                WorkerMessage::JobStats { job_id: 1, hashes: 10, elapsed_ms: 1.. }));
+            assert!(matches!(receive_worker(&mut socket).await, WorkerMessage::NextRange { job_id: 1 }));
+
+            socket.send(mock_job(2, "4294967295")).await.unwrap();
+            socket.send(mock_job(3, "4294967295")).await.unwrap();
+            assert!(matches!(receive_worker(&mut socket).await,
+                WorkerMessage::JobStats { job_id: 2, elapsed_ms: 1.., .. }));
+            socket.send(Message::Close(None)).await.unwrap();
+        });
+
+        let mut progress = Progress::new(Vec::new(), false);
+        let socket = connect_pool(&uri, &HeaderMap::new()).await.unwrap();
+        timeout(SOCKET_TIMEOUT, run_session(socket, NonZeroUsize::MIN, &mut progress))
+            .await.unwrap().unwrap();
+        server.await.unwrap();
+    }
+
+    async fn accept_worker(tcp: TcpStream) -> WebSocketStream<TcpStream> {
+        accept_hdr_async(tcp, |request: &Request, mut response: Response| {
+            assert_eq!(request.headers()[SEC_WEBSOCKET_PROTOCOL], WORK_SUBPROTOCOL);
+            response.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(WORK_SUBPROTOCOL));
+            Ok(response)
+        }).await.unwrap()
+    }
+
+    async fn receive_worker(socket: &mut WebSocketStream<TcpStream>) -> WorkerMessage {
+        let message = socket.next().await.unwrap().unwrap();
+        serde_json::from_str(message.to_text().unwrap()).unwrap()
+    }
+
+    fn mock_job(id: u64, end: &str) -> Message {
+        let zero = format!("0x{}", "00".repeat(32));
+        let frame = serde_json::json!({
+            "type": "job", "jobId": id, "blockHeight": 1,
+            "template": {"bestHash": zero, "preHash": zero, "target": zero, "notBefore": 0},
+            "nonce": {"start": "0", "endInclusive": end},
+            "shareTarget": zero,
+        });
+        Message::Text(frame.to_string().into())
     }
 }

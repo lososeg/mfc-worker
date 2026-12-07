@@ -12,7 +12,8 @@ pub struct Progress<W: Write> {
 
 struct JobProgress {
     id: u64,
-    block_height: Option<u32>,
+    block_height: u32,
+    nonce_count: String,
     found: u64,
     accepted: u64,
     block_candidates: u64,
@@ -30,12 +31,13 @@ impl<W: Write> Progress<W> {
         }
     }
 
-    pub fn start(&mut self, id: u64, block_height: Option<u32>) -> io::Result<()> {
+    pub fn start(&mut self, id: u64, block_height: u32, nonce_count: u128) -> io::Result<()> {
         self.finish()?;
 
         let job = JobProgress {
             id,
             block_height,
+            nonce_count: compact_count(nonce_count),
             found: 0,
             accepted: 0,
             block_candidates: 0,
@@ -111,7 +113,7 @@ impl<W: Write> Progress<W> {
             } else {
                 (rate, "H/s")
             };
-            write!(self.output, " | Хешрейт: {value:.2} {unit}")?;
+            write!(self.output, " | Обработано nonce: {} | Хешрейт: {value:.2} {unit}", measurements.hashes)?;
         }
         write!(self.output, " | Принято: {}", job.accepted)?;
         if job.block_candidates > 0 {
@@ -133,13 +135,29 @@ impl<W: Write> Drop for Progress<W> {
 
 impl JobProgress {
     fn write_line(&self, output: &mut impl Write) -> io::Result<()> {
-        if let Some(height) = self.block_height {
-            write!(output, "Блок #{height} | ")?;
-        } else {
-            write!(output, "Блок ? | ")?;
-        }
-        write!(output, "Найдено шар: {}", self.found)
+        write!(
+            output,
+            "Блок #{} | Nonce: {} | Найдено шар: {}",
+            self.block_height, self.nonce_count, self.found,
+        )
     }
+}
+
+fn compact_count(count: u128) -> String {
+    if count < 1_000 {
+        return count.to_string();
+    }
+    let mut divisor = 1_u128;
+    let mut suffix = "";
+    for next_suffix in ["K", "M", "B", "T", "P", "E"] {
+        if count / divisor < 1_000 {
+            break;
+        }
+        divisor *= 1_000;
+        suffix = next_suffix;
+    }
+    let value = format!("{:.2}", count as f64 / divisor as f64);
+    format!("{}{suffix}", value.trim_end_matches('0').trim_end_matches('.'))
 }
 
 #[cfg(test)]
@@ -149,15 +167,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn assigned_nonce_counts_use_compact_decimal_units() {
+        assert_eq!(compact_count(999), "999");
+        assert_eq!(compact_count(4_000_000), "4M");
+        assert_eq!(compact_count(1 << 22), "4.19M");
+        assert_eq!(compact_count(1 << 32), "4.29B");
+        assert_eq!(compact_count(u128::from(u64::MAX) + 1), "18.45E");
+    }
+
+    #[test]
     fn interactive_jobs_rewrite_the_current_line() {
         let mut output = Vec::new();
         {
             let mut progress = Progress::new(&mut output, true);
-            progress.start(1, Some(123)).unwrap();
+            progress.start(1, 123, 4_000_000).unwrap();
             progress.found_share().unwrap();
             progress.record_result(1, ShareOutcome::Accepted { meets_network_target: false });
             progress.record_measurements(Measurements { hashes: 2_500_000, elapsed: Duration::from_secs(2) });
-            progress.start(2, Some(124)).unwrap();
+            progress.start(2, 124, 100).unwrap();
             progress.found_share().unwrap();
             progress.record_result(1, ShareOutcome::Rejected { reason: Rejection::StaleJob });
             progress.record_measurements(Measurements { hashes: 100, elapsed: Duration::from_secs(2) });
@@ -166,10 +193,10 @@ mod tests {
         assert_eq!(
             String::from_utf8(output).unwrap(),
             concat!(
-                "Блок #123 | Найдено шар: 0",
-                "\rБлок #123 | Найдено шар: 1 | Хешрейт: 1.25 MH/s | Принято: 1\n",
-                "Блок #124 | Найдено шар: 0",
-                "\rБлок #124 | Найдено шар: 1 | Хешрейт: 50.00 H/s | Принято: 0\n",
+                "Блок #123 | Nonce: 4M | Найдено шар: 0",
+                "\rБлок #123 | Nonce: 4M | Найдено шар: 1 | Обработано nonce: 2500000 | Хешрейт: 1.25 MH/s | Принято: 1\n",
+                "Блок #124 | Nonce: 100 | Найдено шар: 0",
+                "\rБлок #124 | Nonce: 100 | Найдено шар: 1 | Обработано nonce: 100 | Хешрейт: 50.00 H/s | Принято: 0\n",
             ),
         );
     }
@@ -179,7 +206,7 @@ mod tests {
         let mut output = Vec::new();
         {
             let mut progress = Progress::new(&mut output, false);
-            progress.start(1, None).unwrap();
+            progress.start(1, 123, 10_000).unwrap();
             progress.found_share().unwrap();
             progress.found_share().unwrap();
             progress.record_result(1, ShareOutcome::Accepted { meets_network_target: true });
@@ -190,7 +217,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "Блок ? | Найдено шар: 2 | Хешрейт: 1.20 kH/s | Принято: 1 | Кандидатов в блок: 1 | Отклонено: 1 (Duplicate)\n",
+            "Блок #123 | Nonce: 10K | Найдено шар: 2 | Обработано nonce: 2400 | Хешрейт: 1.20 kH/s | Принято: 1 | Кандидатов в блок: 1 | Отклонено: 1 (Duplicate)\n",
         );
     }
 }

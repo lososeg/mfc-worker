@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub mod pow;
 
 pub const WORK_PATH: &str = "/v1/work";
+pub const WORK_SUBPROTOCOL: &str = "mfc-work-v2";
 pub const WORKER_HEADER: &str = "x-worker-name";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -29,8 +30,7 @@ pub struct NonceRange {
 pub enum ServerMessage {
     Job {
         job_id: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        block_height: Option<u32>,
+        block_height: u32,
         template: Template,
         nonce: NonceRange,
         share_target: String,
@@ -48,6 +48,7 @@ pub enum ServerMessage {
 pub enum WorkerMessage {
     NextRange { job_id: u64 },
     SubmitShare { job_id: u64, nonce: String },
+    JobStats { job_id: u64, hashes: u64, elapsed_ms: u64 },
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
