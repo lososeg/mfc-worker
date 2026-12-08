@@ -23,13 +23,17 @@ jobs:
           persist-credentials: false
 
       - name: Test on Windows x64
-        run: cargo test --workspace --target x86_64-pc-windows-msvc
+        run: cargo test --workspace --features amd-opencl --target x86_64-pc-windows-msvc
 
-      - name: Build release executable
-        run: cargo build --release --bin mfc-worker --target x86_64-pc-windows-msvc
+      - name: Build CPU and AMD executables
+        run: cargo build --release --features amd-opencl --bin mfc-worker --bin mfc-worker-amd --target x86_64-pc-windows-msvc
 
-      - name: Check that the executable starts
-        run: ./target/x86_64-pc-windows-msvc/release/mfc-worker.exe -help
+      - name: Check that both executables start
+        shell: pwsh
+        run: |
+          ./target/x86_64-pc-windows-msvc/release/mfc-worker.exe -help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./target/x86_64-pc-windows-msvc/release/mfc-worker-amd.exe -help
 
       - name: Package Windows release
         shell: pwsh
@@ -37,6 +41,7 @@ jobs:
           $archive = 'mfc-worker-windows-x64.zip'
           $files = @(
             'target/x86_64-pc-windows-msvc/release/mfc-worker.exe'
+            'target/x86_64-pc-windows-msvc/release/mfc-worker-amd.exe'
             'docs/windows-quick-start.txt'
           )
           Compress-Archive -LiteralPath $files -DestinationPath $archive

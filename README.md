@@ -1,12 +1,12 @@
 # mfc-worker
 
-Rust-клиент для майнинг-пулов MFChain, поддерживающих протокол `mfc-pool`. Воркер получает задания по WebSocket, перебирает `nonce` на CPU и отправляет найденные шары. При смене задания воркер прекращает старый поиск по завершении текущей пачки вычислений.
+Rust-клиент для майнинг-пулов MFChain, поддерживающих протокол `mfc-pool`. Воркер получает задания по WebSocket, перебирает `nonce` на CPU или AMD GPU и отправляет найденные шары. При смене задания воркер прекращает старый поиск по завершении текущей пачки вычислений.
 
 Репозиторий содержит исходники клиента и протокола. Для подключения нужны адрес работающего пула, имя воркера и публичный адрес MFChain для учёта шар. Поддерживаются `mfcx1…`, `tmfcx1…` и 32-байтовый `AccountId` в формате `0x…`.
 
 ## Готовый exe для Windows x64
 
-Скачай `mfc-worker-windows-x64.zip` и `mfc-worker-windows-x64.zip.sha256` из раздела **Assets** нужной версии. Внутри ZIP находятся `mfc-worker.exe` и инструкция `windows-quick-start.txt`. Для запуска Rust и Docker не нужны. [GitHub Releases](https://github.com/lososeg/mfc-worker/releases)
+Скачай `mfc-worker-windows-x64.zip` и `mfc-worker-windows-x64.zip.sha256` из раздела **Assets** нужной версии. ZIP содержит `mfc-worker.exe` для CPU и инструкцию `windows-quick-start.txt`. Сборки с поддержкой AMD включают также `mfc-worker-amd.exe`. Для запуска Rust и Docker не нужны. [GitHub Releases](https://github.com/lososeg/mfc-worker/releases)
 
 Чтобы проверить архив, выполни команду в папке загрузки и сравни значение `Hash` с первыми 64 символами файла `.sha256` без учёта регистра.
 
@@ -23,6 +23,20 @@ Get-FileHash -Algorithm SHA256 .\mfc-worker-windows-x64.zip
 `-name` и `-wallet` обязательны. По умолчанию `-pool` указывает на `ws://127.0.0.1:8080/v1/work`, а `-threads` равен `1`. Адрес по умолчанию подходит для локального пула или SSH-туннеля. Для справки запусти `mfc-worker.exe -help`.
 
 GitHub Actions публикует релиз после пуша тега версии, например `v0.1.0`, если сборка и тесты прошли. Сборки ветки `master` также выкладывают ZIP и SHA-256 на странице прогона. [Build Windows x64](https://github.com/lososeg/mfc-worker/actions/workflows/windows-x64.yml)
+
+## AMD GPU на Windows x64
+
+`mfc-worker-amd.exe` требует AMD GPU с драйвером Windows и поддержкой OpenCL 1.2 или новее. Для списка устройств, проверки первой карты и запуска используй PowerShell в папке с EXE.
+
+```powershell
+.\mfc-worker-amd.exe -list-devices
+.\mfc-worker-amd.exe -self-test
+.\mfc-worker-amd.exe -pool 'ws://5.222.20.126/v1/work' -name amd-1 -wallet '<публичный адрес MFChain>' -device 0
+```
+
+`-self-test` сравнивает результаты первой карты с SHA-256 на CPU локально. `-device` выбирает одну карту из списка, по умолчанию с индексом `0`. Для нескольких карт запусти отдельный процесс с уникальным именем воркера для каждой.
+
+Для сборки из исходников на Windows выполни `cargo build --release --features amd-opencl --bin mfc-worker-amd`. OpenCL загружается из драйвера при запуске, поэтому SDK для сборки не требуется.
 
 ## Запуск в Docker
 

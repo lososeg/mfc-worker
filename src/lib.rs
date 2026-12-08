@@ -1,0 +1,388 @@
+use std::{
+    env,
+    future::pending,
+    io::{self, IsTerminal, Write},
+    time::{Duration, Instant as StdInstant},
+};
+
+use anyhow::{Context, Result, anyhow, ensure};
+use futures_util::{SinkExt, StreamExt};
+use mfc_pool_protocol::{
+    ServerMessage, WORKER_HEADER, WORK_SUBPROTOCOL, WorkerMessage,
+    pow::decode_hash,
+};
+use tokio::{
+    net::TcpStream,
+    time::{error::Elapsed, interval_at, sleep_until, timeout, Instant, MissedTickBehavior},
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{
+        Error as WebSocketError, Message,
+        client::IntoClientRequest,
+        http::{HeaderMap, HeaderValue, Uri, header::SEC_WEBSOCKET_PROTOCOL},
+    },
+};
+
+mod args;
+#[cfg(all(windows, feature = "amd-opencl"))]
+mod amd;
+mod mining;
+mod progress;
+
+use mining::{Backend, MiningJob};
+use progress::Progress;
+
+const PAYOUT_ADDRESS_HEADER: &str = "x-payout-address";
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+const QUICK_RETRIES: u8 = 5;
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const HEARTBEAT_PAYLOAD: &[u8] = b"mfc-worker";
+type PoolSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub async fn run_cpu() -> Result<()> {
+    let Some(arguments) = args::Arguments::parse(env::args().skip(1)).context("Run mfc-worker -help for usage")? else {
+        print!("{}", args::HELP);
+        return Ok(());
+    };
+    let backend = Backend::Cpu(arguments.threads);
+    run(arguments, backend).await
+}
+
+#[cfg(all(windows, feature = "amd-opencl"))]
+pub async fn run_amd() -> Result<()> {
+    let command: Vec<_> = env::args().skip(1).collect();
+    if let [flag] = command.as_slice() {
+        match flag.as_str() {
+            "-list-devices" | "--list-devices" => return amd::list_devices(),
+            "-self-test" | "--self-test" => return amd::self_test(),
+            _ => {}
+        }
+    }
+    let Some(arguments) = args::Arguments::parse_amd(command).context("Run mfc-worker-amd -help for usage")? else {
+        print!("{}", args::AMD_HELP);
+        return Ok(());
+    };
+    let gpu = amd::GpuMiner::new(arguments.device)?;
+    println!("AMD GPU #{}: {}", arguments.device, gpu.name());
+    let backend = Backend::Amd(std::sync::Arc::new(std::sync::Mutex::new(gpu)));
+    run(arguments, backend).await
+}
+
+async fn run(arguments: args::Arguments, backend: Backend) -> Result<()> {
+    let args::Arguments { pool, name: worker, wallet, .. } = arguments;
+    tracing_subscriber::fmt().with_ansi(false).init();
+
+    let uri: Uri = pool.parse().context("invalid -pool WebSocket URL")?;
+    ensure!(
+        matches!(uri.scheme_str(), Some("ws" | "wss")) && uri.host().is_some(),
+        "invalid -pool WebSocket URL",
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        PAYOUT_ADDRESS_HEADER,
+        wallet.parse().context("invalid -wallet header value")?,
+    );
+    headers.insert(
+        WORKER_HEADER,
+        worker.parse().context("invalid -name header value")?,
+    );
+
+    let stdout = io::stdout();
+    let interactive = stdout.is_terminal();
+    let mut progress = Progress::new(stdout, interactive);
+    let mut retries = 0;
+
+    loop {
+        let attempted_at = Instant::now();
+        let (reason, retry_from) = match connect_pool(&uri, &headers).await {
+            Ok(socket) => {
+                retries = 0;
+                match &backend {
+                    Backend::Cpu(threads) => tracing::info!(worker, threads = threads.get(), "Connected to pool"),
+                    #[cfg(all(windows, feature = "amd-opencl"))]
+                    Backend::Amd(_) => tracing::info!(worker, "Connected to pool"),
+                }
+                let reason = run_session(socket, &backend, &mut progress).await?;
+                (reason, Instant::now())
+            }
+            Err(error) if matches!(error.downcast_ref::<WebSocketError>(), Some(WebSocketError::Url(_))) => {
+                return Err(error);
+            }
+            Err(error) => (error, if retries == 0 { Instant::now() } else { attempted_at }),
+        };
+        let next_retry = retry_from + retry_delay(retries);
+        retries = (retries + 1).min(QUICK_RETRIES);
+        let remaining = next_retry.saturating_duration_since(Instant::now());
+        tracing::warn!(
+            reason = %format_args!("{reason:#}"),
+            "Нет соединения с пулом. Следующая попытка через {} с",
+            remaining.as_secs_f64().ceil() as u64,
+        );
+        sleep_until(next_retry).await;
+    }
+}
+
+fn retry_delay(queued_retries: u8) -> Duration {
+    Duration::from_secs(if queued_retries < QUICK_RETRIES { 10 } else { 60 })
+}
+
+async fn connect_pool(uri: &Uri, headers: &HeaderMap) -> Result<PoolSocket> {
+    let mut request = uri.into_client_request().context("invalid -pool WebSocket URL")?;
+    request.headers_mut().extend(headers.clone());
+    request.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(WORK_SUBPROTOCOL));
+    let (socket, response) = timeout(SOCKET_TIMEOUT, connect_async(request))
+        .await
+        .context("pool connection timed out")?
+        .context("could not connect to the pool")?;
+    ensure!(
+        response.headers().get(SEC_WEBSOCKET_PROTOCOL).is_some_and(|value| value == WORK_SUBPROTOCOL),
+        "pool did not negotiate {WORK_SUBPROTOCOL}",
+    );
+    Ok(socket)
+}
+
+async fn run_session(
+    mut socket: PoolSocket,
+    backend: &Backend,
+    progress: &mut Progress<impl Write>,
+) -> Result<anyhow::Error> {
+    let mut active = None;
+    let mut heartbeat = interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut awaiting_pong = false;
+    let session: Result<anyhow::Error> = async {
+        loop {
+            tokio::select! {
+                biased;
+                message = socket.next() => match message.transpose()? {
+                    Some(Message::Text(text)) => match serde_json::from_str::<ServerMessage>(&text)? {
+                        ServerMessage::Job { job_id, block_height, template, nonce, share_target } => {
+                            let received_at = StdInstant::now();
+                            if let Some(stats) = finish_active_job(&mut active, progress).await? {
+                                send_worker_message(&mut socket, stats).await?;
+                            }
+                            let start: u64 = nonce.start.parse().context("invalid range start")?;
+                            let end: u64 = nonce.end_inclusive.parse().context("invalid range end")?;
+                            ensure!(start <= end, "pool returned an empty nonce range");
+                            let nonce_count = u128::from(end) - u128::from(start) + 1;
+                            active = Some(MiningJob::start(
+                                job_id, decode_hash(&template.pre_hash)?, decode_hash(&share_target)?,
+                                start..=end, backend, received_at,
+                            ));
+                            progress.start(job_id, block_height, nonce_count)?;
+                        }
+                        ServerMessage::Idle => {
+                            if let Some(stats) = finish_active_job(&mut active, progress).await? {
+                                send_worker_message(&mut socket, stats).await?;
+                            }
+                            progress.finish()?;
+                            tracing::info!("Waiting for an active template");
+                        }
+                        ServerMessage::ShareResult { job_id, outcome, .. } => {
+                            progress.record_result(job_id, outcome);
+                        }
+                    },
+                    Some(Message::Close(_)) | None => break Ok(anyhow!("pool closed the connection")),
+                    Some(Message::Pong(payload)) if payload.as_ref() == HEARTBEAT_PAYLOAD => {
+                        awaiting_pong = false;
+                    }
+                    Some(_) => {}
+                },
+                _ = heartbeat.tick() => {
+                    if awaiting_pong {
+                        break Ok(anyhow!("pool did not answer the WebSocket ping"));
+                    }
+                    timeout(SOCKET_TIMEOUT, socket.send(Message::Ping(HEARTBEAT_PAYLOAD.into()))).await??;
+                    awaiting_pong = true;
+                }
+                (job_id, share) = next_share(&mut active) => {
+                    let message = match share {
+                        Some(nonce) => {
+                            progress.found_share()?;
+                            WorkerMessage::SubmitShare { job_id, nonce: nonce.to_string() }
+                        }
+                        None => {
+                            if let Some(stats) = finish_active_job(&mut active, progress).await? {
+                                send_worker_message(&mut socket, stats).await?;
+                            }
+                            WorkerMessage::NextRange { job_id }
+                        }
+                    };
+                    send_worker_message(&mut socket, message).await?;
+                }
+            }
+        }
+    }.await;
+    let mining_result = finish_active_job(&mut active, progress).await;
+    let output_result = progress.finish();
+    let reason = match session {
+        Ok(reason) => reason,
+        Err(error) if error.is::<WebSocketError>() || error.is::<Elapsed>() => error,
+        Err(error) => return Err(error),
+    };
+    mining_result?;
+    output_result.context("could not write final job progress")?;
+    Ok(reason)
+}
+
+async fn finish_active_job(
+    active: &mut Option<MiningJob>,
+    progress: &mut Progress<impl Write>,
+) -> Result<Option<WorkerMessage>> {
+    if let Some(job) = active.take() {
+        let job_id = job.id;
+        let measurements = job.finish().await.context("mining thread failed")?;
+        let stats = WorkerMessage::JobStats {
+            job_id,
+            hashes: measurements.hashes,
+            elapsed_ms: u64::try_from(measurements.elapsed.as_millis()).unwrap_or(u64::MAX).max(1),
+        };
+        progress.record_measurements(measurements);
+        return Ok(Some(stats));
+    }
+    Ok(None)
+}
+
+async fn send_worker_message(socket: &mut PoolSocket, message: WorkerMessage) -> Result<()> {
+    let message = Message::Text(serde_json::to_string(&message)?.into());
+    timeout(SOCKET_TIMEOUT, socket.send(message)).await??;
+    Ok(())
+}
+
+async fn next_share(active: &mut Option<MiningJob>) -> (u64, Option<u64>) {
+    match active {
+        Some(job) => (job.id, job.shares.recv().await),
+        None => pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{
+        accept_hdr_async,
+        tungstenite::handshake::server::{Request, Response},
+    };
+
+    use super::*;
+
+    #[test]
+    fn retries_at_ten_second_intervals_five_times_then_once_a_minute() {
+        let intervals: Vec<u64> = (0..8).map(|count| retry_delay(count).as_secs()).collect();
+        assert_eq!(intervals, vec![10, 10, 10, 10, 10, 60, 60, 60]);
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_and_a_socket_reset_both_allow_another_attempt() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("ws://{}/v1/work", listener.local_addr().unwrap()).parse().unwrap();
+        let server = tokio::spawn(async move {
+            for graceful in [true, false] {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut socket = accept_worker(tcp).await;
+                if graceful {
+                    socket.send(Message::Close(None)).await.unwrap();
+                }
+            }
+        });
+
+        let mut progress = Progress::new(Vec::new(), false);
+        for _ in 0..2 {
+            let socket = connect_pool(&uri, &HeaderMap::new()).await.unwrap();
+            timeout(SOCKET_TIMEOUT, run_session(socket, &Backend::Cpu(std::num::NonZeroUsize::MIN), &mut progress))
+                .await
+                .expect("worker did not notice the disconnect")
+                .expect("socket failure should allow another attempt");
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reports_exhausted_and_replaced_jobs_even_when_no_shares_are_found() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("ws://{}/v1/work", listener.local_addr().unwrap()).parse().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = accept_worker(tcp).await;
+            socket.send(mock_job(1, "9")).await.unwrap();
+            assert!(matches!(receive_worker(&mut socket).await,
+                WorkerMessage::JobStats { job_id: 1, hashes: 10, elapsed_ms: 1.. }));
+            assert!(matches!(receive_worker(&mut socket).await, WorkerMessage::NextRange { job_id: 1 }));
+
+            socket.send(mock_job(2, "4294967295")).await.unwrap();
+            socket.send(mock_job(3, "4294967295")).await.unwrap();
+            assert!(matches!(receive_worker(&mut socket).await,
+                WorkerMessage::JobStats { job_id: 2, elapsed_ms: 1.., .. }));
+            socket.send(Message::Close(None)).await.unwrap();
+        });
+
+        let mut progress = Progress::new(Vec::new(), false);
+        let socket = connect_pool(&uri, &HeaderMap::new()).await.unwrap();
+        timeout(SOCKET_TIMEOUT, run_session(socket, &Backend::Cpu(std::num::NonZeroUsize::MIN), &mut progress))
+            .await.unwrap().unwrap();
+        server.await.unwrap();
+    }
+
+    #[cfg(all(windows, feature = "amd-opencl"))]
+    #[tokio::test]
+    #[ignore = "requires a local AMD GPU with OpenCL"]
+    async fn amd_shares_and_next_range_reach_the_pool() {
+        let gpu = amd::GpuMiner::new(0).unwrap();
+        let backend = Backend::Amd(std::sync::Arc::new(std::sync::Mutex::new(gpu)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("ws://{}/v1/work", listener.local_addr().unwrap()).parse().unwrap();
+        let first = u64::MAX - 7;
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = accept_worker(tcp).await;
+            socket.send(job_frame(1, &first.to_string(), &u64::MAX.to_string(), &format!("0x{}", "ff".repeat(32))))
+                .await.unwrap();
+            let mut nonces = Vec::new();
+            for _ in 0..8 {
+                let WorkerMessage::SubmitShare { job_id: 1, nonce } = receive_worker(&mut socket).await else {
+                    panic!("expected an AMD share for job 1");
+                };
+                nonces.push(nonce.parse::<u64>().unwrap());
+            }
+            nonces.sort_unstable();
+            assert_eq!(nonces, (first..=u64::MAX).collect::<Vec<_>>());
+            assert!(matches!(receive_worker(&mut socket).await,
+                WorkerMessage::JobStats { job_id: 1, hashes: 8, elapsed_ms: 1.. }));
+            assert!(matches!(receive_worker(&mut socket).await, WorkerMessage::NextRange { job_id: 1 }));
+            socket.send(Message::Close(None)).await.unwrap();
+        });
+        let mut progress = Progress::new(Vec::new(), false);
+        let socket = connect_pool(&uri, &HeaderMap::new()).await.unwrap();
+        timeout(SOCKET_TIMEOUT, run_session(socket, &backend, &mut progress)).await.unwrap().unwrap();
+        server.await.unwrap();
+    }
+
+    async fn accept_worker(tcp: TcpStream) -> WebSocketStream<TcpStream> {
+        accept_hdr_async(tcp, |request: &Request, mut response: Response| {
+            assert_eq!(request.headers()[SEC_WEBSOCKET_PROTOCOL], WORK_SUBPROTOCOL);
+            response.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(WORK_SUBPROTOCOL));
+            Ok(response)
+        }).await.unwrap()
+    }
+
+    async fn receive_worker(socket: &mut WebSocketStream<TcpStream>) -> WorkerMessage {
+        let message = socket.next().await.unwrap().unwrap();
+        serde_json::from_str(message.to_text().unwrap()).unwrap()
+    }
+
+    fn mock_job(id: u64, end: &str) -> Message {
+        job_frame(id, "0", end, &format!("0x{}", "00".repeat(32)))
+    }
+
+    fn job_frame(id: u64, start: &str, end: &str, share_target: &str) -> Message {
+        let zero = format!("0x{}", "00".repeat(32));
+        let frame = serde_json::json!({
+            "type": "job", "jobId": id, "blockHeight": 1,
+            "template": {"bestHash": zero, "preHash": zero, "target": zero, "notBefore": 0},
+            "nonce": {"start": start, "endInclusive": end},
+            "shareTarget": share_target,
+        });
+        Message::Text(frame.to_string().into())
+    }
+}

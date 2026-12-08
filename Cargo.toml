@@ -1,8 +1,17 @@
 [package]
 name = "mfc-worker"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
+default-run = "mfc-worker"
+
+[features]
+amd-opencl = ["dep:opencl3"]
+
+[[bin]]
+name = "mfc-worker-amd"
+path = "src/bin/mfc-worker-amd.rs"
+required-features = ["amd-opencl"]
 
 [workspace]
 members = ["protocol"]
@@ -17,3 +26,6 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync",
 tokio-tungstenite = "0.29"
 tracing = "0.1"
 tracing-subscriber = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+opencl3 = { version = "0.12.4", optional = true }

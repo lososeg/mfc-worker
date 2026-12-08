@@ -11,17 +11,23 @@ use std::{
 use mfc_pool_protocol::pow::{Hash, hash_nonce};
 use tokio::{
     sync::mpsc,
-    task::{JoinError, JoinHandle},
+    task::JoinHandle,
 };
 
 const BATCH_SIZE: usize = 4096;
+
+pub(crate) enum Backend {
+    Cpu(NonZeroUsize),
+    #[cfg(all(windows, feature = "amd-opencl"))]
+    Amd(Arc<std::sync::Mutex<crate::amd::GpuMiner>>),
+}
 
 pub struct MiningJob {
     pub id: u64,
     pub shares: mpsc::Receiver<u64>,
     stopped: Arc<AtomicBool>,
     started_at: Instant,
-    lanes: Vec<JoinHandle<u64>>,
+    lanes: Vec<JoinHandle<anyhow::Result<u64>>>,
 }
 
 pub(crate) struct Measurements {
@@ -35,27 +41,37 @@ impl MiningJob {
         pre_hash: Hash,
         share_target: Hash,
         range: RangeInclusive<u64>,
-        threads: NonZeroUsize,
+        backend: &Backend,
         started_at: Instant,
     ) -> Self {
         let (send, shares) = mpsc::channel(64);
         let stopped = Arc::new(AtomicBool::new(false));
         let mut lanes = Vec::new();
 
-        for index in 0..threads.get() {
-            let Some(start) = range.start().checked_add(index as u64) else {
-                break;
-            };
-            if start > *range.end() {
-                break;
+        match backend {
+            Backend::Cpu(threads) => {
+                let stride = threads.get() as u64;
+                let end = *range.end();
+                for index in 0..stride {
+                    let Some(start) = range.start().checked_add(index).filter(|start| *start <= end) else {
+                        break;
+                    };
+                    let send = send.clone();
+                    let stopped = stopped.clone();
+                    lanes.push(tokio::task::spawn_blocking(move || {
+                        Ok(search(&pre_hash, &share_target, start..=end, stride, &stopped, &send))
+                    }));
+                }
             }
-            let end = *range.end();
-            let stride = threads.get() as u64;
-            let send = send.clone();
-            let stopped = stopped.clone();
-            lanes.push(tokio::task::spawn_blocking(move || {
-                search(&pre_hash, &share_target, start..=end, stride, &stopped, &send)
-            }));
+            #[cfg(all(windows, feature = "amd-opencl"))]
+            Backend::Amd(gpu) => {
+                let gpu = gpu.clone();
+                let stopped = stopped.clone();
+                lanes.push(tokio::task::spawn_blocking(move || {
+                    let mut gpu = gpu.lock().map_err(|_| anyhow::anyhow!("AMD GPU miner lock is poisoned"))?;
+                    gpu.search(&pre_hash, &share_target, range, &stopped, &send)
+                }));
+            }
         }
 
         Self {
@@ -67,11 +83,11 @@ impl MiningJob {
         }
     }
 
-    pub(crate) async fn finish(mut self) -> Result<Measurements, JoinError> {
+    pub(crate) async fn finish(mut self) -> anyhow::Result<Measurements> {
         self.stop();
         let mut hashes = 0_u64;
         for lane in std::mem::take(&mut self.lanes) {
-            hashes = hashes.saturating_add(lane.await?);
+            hashes = hashes.saturating_add(lane.await??);
         }
         Ok(Measurements {
             hashes,
@@ -130,7 +146,7 @@ mod tests {
             [0; 32],
             [u8::MAX; 32],
             first..=u64::MAX,
-            NonZeroUsize::new(3).unwrap(),
+            &Backend::Cpu(NonZeroUsize::new(3).unwrap()),
             Instant::now(),
         );
         let mut received = Vec::new();
@@ -149,7 +165,7 @@ mod tests {
             [0; 32],
             [0; 32],
             0..=9,
-            NonZeroUsize::new(3).unwrap(),
+            &Backend::Cpu(NonZeroUsize::new(3).unwrap()),
             Instant::now(),
         );
         assert_eq!(job.shares.recv().await, None);

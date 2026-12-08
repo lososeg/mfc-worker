@@ -12,3 +12,19 @@ mfc-worker for Windows x64
 
 The executable runs without Rust or Docker. Set -threads to choose how many
 CPU threads to use. The default is 1. Only a public wallet address is required.
+
+AMD GPU worker
+
+The archive also includes mfc-worker-amd.exe for AMD GPUs with an installed
+Windows graphics driver that supports OpenCL 1.2 or newer. Use these commands
+to list your AMD cards and verify that GPU #0 produces the same results as the CPU.
+
+   .\mfc-worker-amd.exe -list-devices
+   .\mfc-worker-amd.exe -self-test
+
+To mine with the AMD GPU, replace YOUR_PUBLIC_MFCHAIN_ADDRESS and run
+
+   .\mfc-worker-amd.exe -pool 'ws://5.222.20.126/v1/work' -name amd-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS' -device 0
+
+If you have several AMD GPUs, use the index from -list-devices. Each GPU
+worker process uses one card. Press Ctrl+C to stop the worker.
