@@ -1,14 +1,14 @@
-mfc-worker для Windows x64
+mfc-worker for Windows x64
 
-1. Распакуйте архив и откройте PowerShell в распакованной папке.
-2. Подставьте адрес своего пула и публичный адрес кошелька MFChain.
-   Имя воркера можно выбрать самостоятельно. Адрес из примера подходит
-   для пула на этой же машине.
+1. Extract the ZIP and open PowerShell in the extracted folder.
+2. Replace YOUR_PUBLIC_MFCHAIN_ADDRESS with your public MFChain payout
+   address, then run the command below. Choose a different -name for each
+   worker using the same wallet.
 
-   .\mfc-worker.exe -pool 'ws://127.0.0.1:8080/v1/work' -name worker-1 -wallet '<публичный адрес MFChain>' -threads 2
+   .\mfc-worker.exe -pool 'ws://5.222.20.126/v1/work' -name worker-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS' -threads 2
 
-3. Для остановки нажмите Ctrl+C. Для просмотра параметров выполните
+3. Press Ctrl+C to stop the worker. To list available options, run
    .\mfc-worker.exe -help
 
-Для запуска Rust и Docker не нужны. Если убрать -threads, воркер
-использует один поток. Сид-фраза и закрытый ключ не требуются.
+The executable runs without Rust or Docker. Set -threads to choose how many
+CPU threads to use. The default is 1. Only a public wallet address is required.

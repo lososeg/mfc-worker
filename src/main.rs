@@ -51,7 +51,7 @@ async fn main() -> Result<()> {
         print!("{}", args::HELP);
         return Ok(());
     };
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt().with_ansi(false).init();
 
     let uri: Uri = pool.parse().context("invalid -pool WebSocket URL")?;
     ensure!(
