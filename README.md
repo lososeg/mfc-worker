@@ -6,15 +6,23 @@ Rust-клиент для майнинг-пулов MFChain, поддержива
 
 ## Готовый exe для Windows x64
 
-Войди в GitHub и открой [Actions → Build Windows x64](https://github.com/lososeg/mfc-worker/actions/workflows/windows-x64.yml). Выбери последний успешный прогон ветки `master` и скачай `mfc-worker.exe` из раздела **Artifacts**. Для запуска готового файла Rust и Docker не нужны.
+Скачай `mfc-worker-windows-x64.zip` и `mfc-worker-windows-x64.zip.sha256` из раздела **Assets** нужной версии. Внутри ZIP находятся `mfc-worker.exe` и инструкция `windows-quick-start.txt`. Для запуска Rust и Docker не нужны. [GitHub Releases](https://github.com/lososeg/mfc-worker/releases)
 
-Открой PowerShell в папке со скачанным файлом и задай параметры подключения:
+Чтобы проверить архив, выполни команду в папке загрузки и сравни значение `Hash` с первыми 64 символами файла `.sha256` без учёта регистра.
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\mfc-worker-windows-x64.zip
+```
+
+Распакуй ZIP, открой PowerShell в распакованной папке и запусти воркер с адресом своего пула и публичным адресом кошелька.
 
 ```powershell
 .\mfc-worker.exe -pool 'ws://127.0.0.1:8080/v1/work' -name worker-1 -wallet '<публичный адрес MFChain>' -threads 2
 ```
 
 `-name` и `-wallet` обязательны. По умолчанию `-pool` указывает на `ws://127.0.0.1:8080/v1/work`, а `-threads` равен `1`. Адрес по умолчанию подходит для локального пула или SSH-туннеля. Для справки запусти `mfc-worker.exe -help`.
+
+GitHub Actions публикует релиз после пуша тега версии, например `v0.1.0`, если сборка и тесты прошли. Сборки ветки `master` также выкладывают ZIP и SHA-256 на странице прогона. [Build Windows x64](https://github.com/lososeg/mfc-worker/actions/workflows/windows-x64.yml)
 
 ## Запуск в Docker
 
