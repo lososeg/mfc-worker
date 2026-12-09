@@ -1,7 +1,7 @@
 use std::{
     env,
     future::pending,
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal},
     time::{Duration, Instant as StdInstant},
 };
 
@@ -27,11 +27,15 @@ use tokio_tungstenite::{
 mod args;
 #[cfg(all(windows, feature = "amd-opencl"))]
 mod amd;
+#[cfg(all(windows, feature = "amd-opencl"))]
+mod amd_telemetry;
+#[cfg(all(windows, feature = "amd-opencl"))]
+mod multi_gpu;
 mod mining;
 mod progress;
 
 use mining::{Backend, MiningJob};
-use progress::Progress;
+use progress::{Progress, SessionProgress};
 
 const PAYOUT_ADDRESS_HEADER: &str = "x-payout-address";
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
@@ -63,21 +67,19 @@ pub async fn run_amd() -> Result<()> {
         print!("{}", args::AMD_HELP);
         return Ok(());
     };
-    let gpu = amd::GpuMiner::new(arguments.device)?;
-    println!("AMD GPU #{}: {}", arguments.device, gpu.name());
-    let backend = Backend::Amd(std::sync::Arc::new(std::sync::Mutex::new(gpu)));
-    run(arguments, backend).await
+    multi_gpu::run(arguments).await
 }
 
-async fn run(arguments: args::Arguments, backend: Backend) -> Result<()> {
-    let args::Arguments { pool, name: worker, wallet, .. } = arguments;
-    tracing_subscriber::fmt().with_ansi(false).init();
-
+fn pool_uri(pool: &str) -> Result<Uri> {
     let uri: Uri = pool.parse().context("invalid -pool WebSocket URL")?;
     ensure!(
         matches!(uri.scheme_str(), Some("ws" | "wss")) && uri.host().is_some(),
         "invalid -pool WebSocket URL",
     );
+    Ok(uri)
+}
+
+fn worker_headers(worker: &str, wallet: &str) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     headers.insert(
         PAYOUT_ADDRESS_HEADER,
@@ -87,6 +89,14 @@ async fn run(arguments: args::Arguments, backend: Backend) -> Result<()> {
         WORKER_HEADER,
         worker.parse().context("invalid -name header value")?,
     );
+    Ok(headers)
+}
+
+async fn run(arguments: args::Arguments, backend: Backend) -> Result<()> {
+    let args::Arguments { pool, name: worker, wallet, threads, .. } = arguments;
+    tracing_subscriber::fmt().with_ansi(false).init();
+    let uri = pool_uri(&pool)?;
+    let headers = worker_headers(&worker, &wallet)?;
 
     let stdout = io::stdout();
     let interactive = stdout.is_terminal();
@@ -98,11 +108,7 @@ async fn run(arguments: args::Arguments, backend: Backend) -> Result<()> {
         let (reason, retry_from) = match connect_pool(&uri, &headers).await {
             Ok(socket) => {
                 retries = 0;
-                match &backend {
-                    Backend::Cpu(threads) => tracing::info!(worker, threads = threads.get(), "Connected to pool"),
-                    #[cfg(all(windows, feature = "amd-opencl"))]
-                    Backend::Amd(_) => tracing::info!(worker, "Connected to pool"),
-                }
+                tracing::info!(worker, threads = threads.get(), "Connected to pool");
                 let reason = run_session(socket, &backend, &mut progress).await?;
                 (reason, Instant::now())
             }
@@ -145,7 +151,7 @@ async fn connect_pool(uri: &Uri, headers: &HeaderMap) -> Result<PoolSocket> {
 async fn run_session(
     mut socket: PoolSocket,
     backend: &Backend,
-    progress: &mut Progress<impl Write>,
+    progress: &mut impl SessionProgress,
 ) -> Result<anyhow::Error> {
     let mut active = None;
     let mut heartbeat = interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
@@ -176,8 +182,7 @@ async fn run_session(
                             if let Some(stats) = finish_active_job(&mut active, progress).await? {
                                 send_worker_message(&mut socket, stats).await?;
                             }
-                            progress.finish()?;
-                            tracing::info!("Waiting for an active template");
+                            progress.idle()?;
                         }
                         ServerMessage::ShareResult { job_id, outcome, .. } => {
                             progress.record_result(job_id, outcome);
@@ -228,7 +233,7 @@ async fn run_session(
 
 async fn finish_active_job(
     active: &mut Option<MiningJob>,
-    progress: &mut Progress<impl Write>,
+    progress: &mut impl SessionProgress,
 ) -> Result<Option<WorkerMessage>> {
     if let Some(job) = active.take() {
         let job_id = job.id;
@@ -329,7 +334,10 @@ mod tests {
     #[ignore = "requires a local AMD GPU with OpenCL"]
     async fn amd_shares_and_next_range_reach_the_pool() {
         let gpu = amd::GpuMiner::new(0).unwrap();
-        let backend = Backend::Amd(std::sync::Arc::new(std::sync::Mutex::new(gpu)));
+        let backend = Backend::Amd {
+            gpu: std::sync::Arc::new(std::sync::Mutex::new(gpu)),
+            completed: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let uri = format!("ws://{}/v1/work", listener.local_addr().unwrap()).parse().unwrap();
         let first = u64::MAX - 7;
@@ -359,14 +367,22 @@ mod tests {
     }
 
     async fn accept_worker(tcp: TcpStream) -> WebSocketStream<TcpStream> {
+        accept_worker_with(tcp, |_| {}).await
+    }
+
+    pub(super) async fn accept_worker_with(
+        tcp: TcpStream,
+        inspect: impl FnOnce(&Request) + Unpin,
+    ) -> WebSocketStream<TcpStream> {
         accept_hdr_async(tcp, |request: &Request, mut response: Response| {
             assert_eq!(request.headers()[SEC_WEBSOCKET_PROTOCOL], WORK_SUBPROTOCOL);
+            inspect(request);
             response.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(WORK_SUBPROTOCOL));
             Ok(response)
         }).await.unwrap()
     }
 
-    async fn receive_worker(socket: &mut WebSocketStream<TcpStream>) -> WorkerMessage {
+    pub(super) async fn receive_worker(socket: &mut WebSocketStream<TcpStream>) -> WorkerMessage {
         let message = socket.next().await.unwrap().unwrap();
         serde_json::from_str(message.to_text().unwrap()).unwrap()
     }
@@ -375,7 +391,7 @@ mod tests {
         job_frame(id, "0", end, &format!("0x{}", "00".repeat(32)))
     }
 
-    fn job_frame(id: u64, start: &str, end: &str, share_target: &str) -> Message {
+    pub(super) fn job_frame(id: u64, start: &str, end: &str, share_target: &str) -> Message {
         let zero = format!("0x{}", "00".repeat(32));
         let frame = serde_json::json!({
             "type": "job", "jobId": id, "blockHeight": 1,

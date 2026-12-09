@@ -19,7 +19,10 @@ const BATCH_SIZE: usize = 4096;
 pub(crate) enum Backend {
     Cpu(NonZeroUsize),
     #[cfg(all(windows, feature = "amd-opencl"))]
-    Amd(Arc<std::sync::Mutex<crate::amd::GpuMiner>>),
+    Amd {
+        gpu: Arc<std::sync::Mutex<crate::amd::GpuMiner>>,
+        completed: Arc<std::sync::atomic::AtomicU64>,
+    },
 }
 
 pub struct MiningJob {
@@ -64,12 +67,13 @@ impl MiningJob {
                 }
             }
             #[cfg(all(windows, feature = "amd-opencl"))]
-            Backend::Amd(gpu) => {
+            Backend::Amd { gpu, completed } => {
                 let gpu = gpu.clone();
                 let stopped = stopped.clone();
+                let completed = completed.clone();
                 lanes.push(tokio::task::spawn_blocking(move || {
                     let mut gpu = gpu.lock().map_err(|_| anyhow::anyhow!("AMD GPU miner lock is poisoned"))?;
-                    gpu.search(&pre_hash, &share_target, range, &stopped, &send)
+                    gpu.search(&pre_hash, &share_target, range, &stopped, &completed, &send)
                 }));
             }
         }

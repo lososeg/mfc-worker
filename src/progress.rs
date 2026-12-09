@@ -4,6 +4,15 @@ use mfc_pool_protocol::{Rejection, ShareOutcome};
 
 use crate::mining::Measurements;
 
+pub(crate) trait SessionProgress {
+    fn start(&mut self, id: u64, block_height: u32, nonce_count: u128) -> io::Result<()>;
+    fn found_share(&mut self) -> io::Result<()>;
+    fn record_result(&mut self, job_id: u64, outcome: ShareOutcome);
+    fn record_measurements(&mut self, measurements: Measurements);
+    fn finish(&mut self) -> io::Result<()>;
+    fn idle(&mut self) -> io::Result<()>;
+}
+
 pub struct Progress<W: Write> {
     output: W,
     interactive: bool,
@@ -30,8 +39,10 @@ impl<W: Write> Progress<W> {
             job: None,
         }
     }
+}
 
-    pub fn start(&mut self, id: u64, block_height: u32, nonce_count: u128) -> io::Result<()> {
+impl<W: Write> SessionProgress for Progress<W> {
+    fn start(&mut self, id: u64, block_height: u32, nonce_count: u128) -> io::Result<()> {
         self.finish()?;
 
         let job = JobProgress {
@@ -53,7 +64,7 @@ impl<W: Write> Progress<W> {
         Ok(())
     }
 
-    pub fn found_share(&mut self) -> io::Result<()> {
+    fn found_share(&mut self) -> io::Result<()> {
         if let Some(job) = &mut self.job {
             job.found += 1;
             if self.interactive {
@@ -66,7 +77,7 @@ impl<W: Write> Progress<W> {
         Ok(())
     }
 
-    pub fn record_result(&mut self, job_id: u64, outcome: ShareOutcome) {
+    fn record_result(&mut self, job_id: u64, outcome: ShareOutcome) {
         let Some(job) = self.job.as_mut().filter(|job| job.id == job_id) else {
             return;
         };
@@ -84,13 +95,13 @@ impl<W: Write> Progress<W> {
         }
     }
 
-    pub fn record_measurements(&mut self, measurements: Measurements) {
+    fn record_measurements(&mut self, measurements: Measurements) {
         if let Some(job) = &mut self.job {
             job.measurements = Some(measurements);
         }
     }
 
-    pub fn finish(&mut self) -> io::Result<()> {
+    fn finish(&mut self) -> io::Result<()> {
         let Some(job) = self.job.take() else {
             return Ok(());
         };
@@ -125,6 +136,12 @@ impl<W: Write> Progress<W> {
         }
         writeln!(self.output)?;
         self.output.flush()
+    }
+
+    fn idle(&mut self) -> io::Result<()> {
+        self.finish()?;
+        tracing::info!("Waiting for an active template");
+        Ok(())
     }
 }
 

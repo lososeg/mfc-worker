@@ -1,7 +1,7 @@
 use std::{
     ops::RangeInclusive,
     ptr::{null, null_mut},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -33,7 +33,10 @@ fn devices() -> Result<Vec<Device>> {
         };
         for id in ids {
             let device = Device::new(id);
-            if device.vendor_id()? == AMD_VENDOR_ID && device.available()? && device.compiler_available()? {
+            if device.vendor_id().ok() == Some(AMD_VENDOR_ID)
+                && device.available().unwrap_or(false)
+                && device.compiler_available().unwrap_or(false)
+            {
                 devices.push(device);
             }
         }
@@ -47,10 +50,63 @@ fn name(device: &Device) -> Result<String> {
 }
 
 pub(crate) fn list_devices() -> Result<()> {
-    for (index, device) in devices()?.iter().enumerate() {
-        println!("{index}: {}", name(device)?);
+    for (index, device) in inventory()?.iter().enumerate() {
+        match device.pci {
+            Some(pci) => println!("{index}: {} (PCI {pci})", device.name),
+            None => println!("{index}: {}", device.name),
+        }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PciAddress {
+    domain: u32,
+    pub(crate) bus: u8,
+    pub(crate) device: u8,
+    pub(crate) function: u8,
+}
+
+impl PciAddress {
+    pub(crate) fn adl_key(self) -> Option<(u8, u8, u8)> {
+        (self.domain == 0).then_some((self.bus, self.device, self.function))
+    }
+}
+
+impl std::fmt::Display for PciAddress {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(output, "{:04x}:{:02x}:{:02x}.{:x}", self.domain, self.bus, self.device, self.function)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct GpuDevice {
+    device: Device,
+    pub(crate) name: String,
+    pub(crate) pci: Option<PciAddress>,
+}
+
+pub(crate) fn inventory() -> Result<Vec<GpuDevice>> {
+    let devices = devices()?.into_iter().map(|device| {
+        let pci = if let Ok(pci) = device.pcibusinfokhr_intel() {
+            match (pci.pci_bus, pci.pci_device, pci.pci_function) {
+                (0..=255, 0..=31, 0..=7) => Some(PciAddress {
+                    domain: pci.pci_domain,
+                    bus: pci.pci_bus as u8,
+                    device: pci.pci_device as u8,
+                    function: pci.pci_function as u8,
+                }),
+                _ => None,
+            }
+        } else {
+            device.topology_amd().ok().map(|pci| PciAddress {
+                domain: 0, bus: pci.bus, device: pci.device, function: pci.function,
+            })
+        }.filter(|pci| pci.device <= 31 && pci.function <= 7);
+        let name = name(&device).unwrap_or_else(|_| String::from("AMD GPU"));
+        GpuDevice { name, device, pci }
+    }).collect();
+    Ok(devices)
 }
 
 pub(crate) struct GpuMiner {
@@ -65,10 +121,13 @@ pub(crate) struct GpuMiner {
 
 impl GpuMiner {
     pub(crate) fn new(index: usize) -> Result<Self> {
-        let devices = devices()?;
-        let device = devices.get(index).context("invalid AMD GPU index, run -list-devices")?;
+        Self::from_device(inventory()?.get(index).context("invalid AMD GPU index, run -list-devices")?)
+    }
+
+    pub(crate) fn from_device(gpu: &GpuDevice) -> Result<Self> {
+        let device = &gpu.device;
         ensure!(device.endian_little()?, "the AMD GPU must use little-endian OpenCL buffers");
-        let name = name(device)?;
+        let name = gpu.name.clone();
         let context = Context::from_device(device).context("cannot create AMD OpenCL context")?;
         // The OpenCL 1.2 queue API works with older AMD drivers too.
         #[allow(deprecated)]
@@ -130,6 +189,7 @@ impl GpuMiner {
         target: &Hash,
         range: RangeInclusive<u64>,
         stopped: &AtomicBool,
+        completed: &AtomicU64,
         send: &mpsc::Sender<u64>,
     ) -> Result<u64> {
         self.set_work(pre_hash, target).context("cannot transfer the job to the AMD GPU")?;
@@ -140,6 +200,7 @@ impl GpuMiner {
             let count = ((end - first).min((BATCH_SIZE - 1) as u64) + 1) as usize;
             let results = self.batch(first, count).context("AMD SHA-256 dispatch failed")?;
             hashes = hashes.saturating_add(count as u64);
+            completed.fetch_add(count as u64, Ordering::Relaxed);
             for &offset in results {
                 if stopped.load(Ordering::Relaxed) {
                     return Ok(hashes);

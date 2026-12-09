@@ -26,5 +26,12 @@ To mine with the AMD GPU, replace YOUR_PUBLIC_MFCHAIN_ADDRESS and run
 
    .\mfc-worker-amd.exe -pool 'ws://5.222.20.126/v1/work' -name amd-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS' -device 0
 
-If you have several AMD GPUs, use the index from -list-devices. Each GPU
-worker process uses one card. Press Ctrl+C to stop the worker.
+GPU 0 is the default. To run multiple AMD GPUs in one process, use their
+indices from -list-devices (for example, -device 0,1), or select -device all.
+Each GPU connects separately using the same wallet. When multiple GPUs are
+selected, the pool sees names such as amd-1-gpu0 and amd-1-gpu1.
+
+The console shows the total hash rate and each GPU's state, hash rate, accepted
+and rejected shares, and available AMD driver sensor readings. N/A means a
+reading is unavailable. Redirected output prints plain-text snapshots about
+every 10 seconds. Press Ctrl+C to stop the worker.
