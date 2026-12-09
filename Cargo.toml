@@ -1,6 +1,6 @@
 [package]
 name = "mfc-worker"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 publish = false
 default-run = "mfc-worker"
@@ -34,10 +34,12 @@ tokio-tungstenite = "0.29"
 
 [target.'cfg(windows)'.dependencies]
 libloading = { version = "0.8", optional = true }
-opencl3 = { version = "0.12.4", optional = true }
 serde = { version = "1", features = ["derive"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 wmi = { version = "0.18", default-features = false }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+opencl3 = { version = "0.12.4", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 libloading = "0.8"

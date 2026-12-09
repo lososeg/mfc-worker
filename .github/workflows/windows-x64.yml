@@ -109,6 +109,87 @@ jobs:
           archive: false
           if-no-files-found: error
 
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up CUDA 12.4 NVRTC
+        shell: bash
+        run: |
+          package=cuda_nvrtc-linux-x86_64-12.4.99-archive
+          archive="$RUNNER_TEMP/$package.tar.xz"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/linux-x86_64/$package.tar.xz" \
+            --output "$archive"
+          # NVIDIA CUDA 12.4.0 redistribution manifest
+          printf '%s  %s\n' '19746bd29e151e1e6d1ce7371a30b5218fe150d2a911466c9ae0c382b37886ea' "$archive" | sha256sum --check
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          printf 'LD_LIBRARY_PATH=%s\n' "$RUNNER_TEMP/$package/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      - name: Test on Linux x64
+        run: cargo test --workspace --features amd-opencl,nvidia-cuda --target x86_64-unknown-linux-gnu
+
+      - name: Build Linux x64 executables
+        run: cargo build --release --features amd-opencl,nvidia-cuda --bin mfc-worker --bin mfc-worker-amd --bin mfc-worker-nvidia --target x86_64-unknown-linux-gnu
+
+      - name: Check and package Linux workers separately
+        shell: bash
+        run: |
+          unset LD_LIBRARY_PATH
+          bin=target/x86_64-unknown-linux-gnu/release
+          for worker in mfc-worker mfc-worker-amd mfc-worker-nvidia; do
+            "$bin/$worker" -help
+            archive="$worker-linux-x64.zip"
+            zip -j "$archive" "$bin/$worker" docs/linux-quick-start.md
+            sha256sum "$archive" > "$archive.sha256"
+          done
+
+      - name: Upload Linux CPU ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: mfc-worker-linux-x64.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload Linux CPU ZIP checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: mfc-worker-linux-x64.zip.sha256
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload Linux AMD ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: mfc-worker-amd-linux-x64.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload Linux AMD ZIP checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: mfc-worker-amd-linux-x64.zip.sha256
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload Linux NVIDIA ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: mfc-worker-nvidia-linux-x64.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload Linux NVIDIA ZIP checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: mfc-worker-nvidia-linux-x64.zip.sha256
+          archive: false
+          if-no-files-found: error
+
   android:
     runs-on: ubuntu-24.04
     env:
@@ -167,7 +248,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [windows, android]
+    needs: [windows, linux, android]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     concurrency:
@@ -194,6 +275,9 @@ jobs:
             mfc-worker-windows-x64.zip
             mfc-worker-amd-windows-x64.zip
             mfc-worker-nvidia-windows-x64.zip
+            mfc-worker-linux-x64.zip
+            mfc-worker-amd-linux-x64.zip
+            mfc-worker-nvidia-linux-x64.zip
             mfc-worker-android-arm64.zip
           )
           checksums=()

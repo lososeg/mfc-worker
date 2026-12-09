@@ -13,6 +13,9 @@ Rust-клиент для майнинг-пулов MFChain, поддержива
 | Windows x64, CPU | `mfc-worker-windows-x64.zip` | `mfc-worker.exe` |
 | Windows x64, AMD GPU | `mfc-worker-amd-windows-x64.zip` | `mfc-worker-amd.exe` |
 | Windows x64, NVIDIA GPU | `mfc-worker-nvidia-windows-x64.zip` | `mfc-worker-nvidia.exe` |
+| Linux x64, CPU | `mfc-worker-linux-x64.zip` | `mfc-worker` |
+| Linux x64, AMD GPU | `mfc-worker-amd-linux-x64.zip` | `mfc-worker-amd` |
+| Linux x64, NVIDIA GPU | `mfc-worker-nvidia-linux-x64.zip` | `mfc-worker-nvidia` |
 | Android ARM64, CPU | `mfc-worker-android-arm64.zip` | `mfc-worker` |
 
 GitHub Actions публикует архивы и их контрольные суммы после пуша тега версии. Сборки ветки `master` также выкладывают файлы на странице прогона. [Build worker release archives](https://github.com/lososeg/mfc-worker/actions/workflows/windows-x64.yml)
@@ -34,6 +37,10 @@ Get-FileHash -Algorithm SHA256 .\mfc-worker-windows-x64.zip
 `-name` и `-wallet` обязательны. По умолчанию `-pool` указывает на `ws://127.0.0.1:8080/v1/work`, а `-threads` равен `1`. Адрес по умолчанию подходит для локального пула или SSH-туннеля. Для справки запусти `mfc-worker.exe -help`.
 
 Внизу консоли закреплена панель CPU с загрузкой, частотой, использованием памяти и температурой. Температура CPU доступна, когда её публикует Windows или запущенный LibreHardwareMonitor либо OpenHardwareMonitor. Общая зона ACPI показана отдельно. Недоступные показания отмечены `N/A`.
+
+## Linux x64
+
+Выбери архив для своего оборудования. Для AMD нужен OpenCL-драйвер с поддержкой OpenCL 1.2, для NVIDIA — драйвер с поддержкой CUDA 12.4. [Инструкция для Linux](docs/linux-quick-start.md)
 
 ## Android ARM64
 

@@ -18,7 +18,7 @@ const BATCH_SIZE: usize = 4096;
 
 pub(crate) enum Backend {
     Cpu(NonZeroUsize),
-    #[cfg(all(windows, feature = "amd-opencl"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
     Amd {
         gpu: Arc<std::sync::Mutex<crate::amd::GpuMiner>>,
         completed: Arc<std::sync::atomic::AtomicU64>,
@@ -81,7 +81,7 @@ impl MiningJob {
                     }));
                 }
             }
-            #[cfg(all(windows, feature = "amd-opencl"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
             Backend::Amd { gpu, completed } => {
                 let gpu = gpu.clone();
                 let stopped = stopped.clone();

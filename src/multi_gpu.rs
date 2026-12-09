@@ -34,16 +34,18 @@ use crate::{
     any(windows, target_os = "linux")
 ))]
 use crate::nvidia;
+#[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
+use crate::amd;
 #[cfg(all(windows, feature = "amd-opencl"))]
 use crate::{
-    amd::{self, PciAddress},
+    amd::PciAddress,
     amd_telemetry::{self, Sensors},
     console::value,
 };
 
 #[derive(Clone)]
 enum Device {
-    #[cfg(all(windows, feature = "amd-opencl"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
     Amd(amd::GpuDevice),
     #[cfg(all(
         feature = "nvidia-cuda",
@@ -56,7 +58,7 @@ enum Device {
 impl Device {
     fn name(&self) -> &str {
         match self {
-            #[cfg(all(windows, feature = "amd-opencl"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
             Self::Amd(device) => &device.name,
             #[cfg(all(
                 feature = "nvidia-cuda",
@@ -69,7 +71,7 @@ impl Device {
 
     fn backend(&self, completed: Arc<AtomicU64>) -> Result<Backend> {
         match self {
-            #[cfg(all(windows, feature = "amd-opencl"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
             Self::Amd(device) => Ok(Backend::Amd {
                 gpu: Arc::new(Mutex::new(amd::GpuMiner::from_device(device)?)),
                 completed,
@@ -110,7 +112,7 @@ struct Row {
     rate: f64,
 }
 
-#[cfg(all(windows, feature = "amd-opencl"))]
+#[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
 pub(crate) async fn run_amd(arguments: Arguments) -> Result<()> {
     let inventory = amd::inventory()?.into_iter().map(Device::Amd).collect();
     run(arguments, inventory, "AMD").await
@@ -141,7 +143,7 @@ async fn run(arguments: Arguments, inventory: Vec<Device>, vendor: &str) -> Resu
     for &index in &indices {
         match &inventory[index] {
             Device::Nvidia(device) => device.check()?,
-            #[cfg(all(windows, feature = "amd-opencl"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
             Device::Amd(_) => {}
         }
     }

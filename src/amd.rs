@@ -67,6 +67,7 @@ pub(crate) struct PciAddress {
     pub(crate) function: u8,
 }
 
+#[cfg(windows)]
 impl PciAddress {
     pub(crate) fn adl_key(self) -> Option<(u8, u8, u8)> {
         (self.domain == 0).then_some((self.bus, self.device, self.function))
