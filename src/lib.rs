@@ -30,9 +30,11 @@ mod cpu_telemetry;
 mod amd;
 #[cfg(all(windows, feature = "amd-opencl"))]
 mod amd_telemetry;
-#[cfg(all(windows, feature = "amd-opencl"))]
-mod multi_gpu;
 mod mining;
+#[cfg(any(all(windows, feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+mod multi_gpu;
+#[cfg(all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux")))]
+mod nvidia;
 mod progress;
 
 use console::{Display, rate_label, value};
@@ -65,11 +67,30 @@ pub async fn run_amd() -> Result<()> {
             _ => {}
         }
     }
-    let Some(arguments) = args::Arguments::parse_amd(command).context("Run mfc-worker-amd -help for usage")? else {
+    let Some(arguments) = args::Arguments::parse_gpu(command).context("Run mfc-worker-amd -help for usage")? else {
         print!("{}", args::AMD_HELP);
         return Ok(());
     };
-    multi_gpu::run(arguments).await
+    multi_gpu::run_amd(arguments).await
+}
+
+#[cfg(all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux")))]
+pub async fn run_nvidia() -> Result<()> {
+    let command: Vec<_> = env::args().skip(1).collect();
+    if let [flag] = command.as_slice() {
+        match flag.as_str() {
+            "-list-devices" | "--list-devices" => return nvidia::list_devices(),
+            "-self-test" | "--self-test" => return nvidia::self_test(),
+            _ => {}
+        }
+    }
+    let Some(arguments) =
+        args::Arguments::parse_gpu(command).context("Run mfc-worker-nvidia -help for usage")?
+    else {
+        print!("{}", args::NVIDIA_HELP);
+        return Ok(());
+    };
+    multi_gpu::run_nvidia(arguments).await
 }
 
 fn pool_uri(pool: &str) -> Result<Uri> {
@@ -401,6 +422,24 @@ mod tests {
             gpu: std::sync::Arc::new(std::sync::Mutex::new(gpu)),
             completed: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
+        gpu_shares_and_next_range_reach_the_pool(backend).await;
+    }
+
+    #[cfg(all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux")))]
+    #[tokio::test]
+    #[ignore = "requires a local NVIDIA GPU with CUDA"]
+    async fn nvidia_shares_and_next_range_reach_the_pool() {
+        let devices = nvidia::inventory().unwrap();
+        let gpu = nvidia::GpuMiner::from_device(&devices[0]).unwrap();
+        let backend = Backend::Nvidia {
+            gpu: std::sync::Arc::new(std::sync::Mutex::new(gpu)),
+            completed: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        gpu_shares_and_next_range_reach_the_pool(backend).await;
+    }
+
+    #[cfg(any(all(windows, feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+    async fn gpu_shares_and_next_range_reach_the_pool(backend: Backend) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let uri = format!("ws://{}/v1/work", listener.local_addr().unwrap()).parse().unwrap();
         let first = u64::MAX - 7;
@@ -412,7 +451,7 @@ mod tests {
             let mut nonces = Vec::new();
             for _ in 0..8 {
                 let WorkerMessage::SubmitShare { job_id: 1, nonce } = receive_worker(&mut socket).await else {
-                    panic!("expected an AMD share for job 1");
+                    panic!("expected a GPU share for job 1");
                 };
                 nonces.push(nonce.parse::<u64>().unwrap());
             }

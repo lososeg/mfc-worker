@@ -7,11 +7,17 @@ default-run = "mfc-worker"
 
 [features]
 amd-opencl = ["dep:opencl3", "dep:libloading"]
+nvidia-cuda = ["dep:cudarc"]
 
 [[bin]]
 name = "mfc-worker-amd"
 path = "src/bin/mfc-worker-amd.rs"
 required-features = ["amd-opencl"]
+
+[[bin]]
+name = "mfc-worker-nvidia"
+path = "src/bin/mfc-worker-nvidia.rs"
+required-features = ["nvidia-cuda"]
 
 [workspace]
 members = ["protocol"]
@@ -35,3 +41,9 @@ wmi = { version = "0.18", default-features = false }
 
 [target.'cfg(target_os = "android")'.dependencies]
 libloading = "0.8"
+
+[target.'cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))'.dependencies]
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12040"] }
+
+[build-dependencies]
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "nvrtc", "dynamic-loading", "cuda-12040"] }

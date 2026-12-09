@@ -19,16 +19,86 @@ use tokio_tungstenite::tungstenite::{
 
 use crate::{
     QUICK_RETRIES,
-    amd::{self, GpuDevice, GpuMiner, PciAddress},
-    amd_telemetry::{self, Sensors},
     args::Arguments,
     connect_pool,
-    console::{Display, rate_label, value},
+    console::{Display, rate_label},
     mining::Backend,
     pool_uri,
     progress::{Progress, State, Statistics},
     retry_delay, run_session, worker_headers,
 };
+
+#[cfg(all(
+    feature = "nvidia-cuda",
+    target_arch = "x86_64",
+    any(windows, target_os = "linux")
+))]
+use crate::nvidia;
+#[cfg(all(windows, feature = "amd-opencl"))]
+use crate::{
+    amd::{self, PciAddress},
+    amd_telemetry::{self, Sensors},
+    console::value,
+};
+
+#[derive(Clone)]
+enum Device {
+    #[cfg(all(windows, feature = "amd-opencl"))]
+    Amd(amd::GpuDevice),
+    #[cfg(all(
+        feature = "nvidia-cuda",
+        target_arch = "x86_64",
+        any(windows, target_os = "linux")
+    ))]
+    Nvidia(nvidia::Device),
+}
+
+impl Device {
+    fn name(&self) -> &str {
+        match self {
+            #[cfg(all(windows, feature = "amd-opencl"))]
+            Self::Amd(device) => &device.name,
+            #[cfg(all(
+                feature = "nvidia-cuda",
+                target_arch = "x86_64",
+                any(windows, target_os = "linux")
+            ))]
+            Self::Nvidia(device) => &device.name,
+        }
+    }
+
+    fn backend(&self, completed: Arc<AtomicU64>) -> Result<Backend> {
+        match self {
+            #[cfg(all(windows, feature = "amd-opencl"))]
+            Self::Amd(device) => Ok(Backend::Amd {
+                gpu: Arc::new(Mutex::new(amd::GpuMiner::from_device(device)?)),
+                completed,
+            }),
+            #[cfg(all(
+                feature = "nvidia-cuda",
+                target_arch = "x86_64",
+                any(windows, target_os = "linux")
+            ))]
+            Self::Nvidia(device) => Ok(Backend::Nvidia {
+                gpu: Arc::new(Mutex::new(nvidia::GpuMiner::from_device(device)?)),
+                completed,
+            }),
+        }
+    }
+
+    #[cfg(all(windows, feature = "amd-opencl"))]
+    fn amd_pci(&self) -> Option<PciAddress> {
+        match self {
+            Self::Amd(device) => device.pci,
+            #[cfg(all(
+                feature = "nvidia-cuda",
+                target_arch = "x86_64",
+                any(windows, target_os = "linux")
+            ))]
+            Self::Nvidia(_) => None,
+        }
+    }
+}
 
 struct Row {
     index: usize,
@@ -40,16 +110,49 @@ struct Row {
     rate: f64,
 }
 
-pub(crate) async fn run(arguments: Arguments) -> Result<()> {
+#[cfg(all(windows, feature = "amd-opencl"))]
+pub(crate) async fn run_amd(arguments: Arguments) -> Result<()> {
+    let inventory = amd::inventory()?.into_iter().map(Device::Amd).collect();
+    run(arguments, inventory, "AMD").await
+}
+
+#[cfg(all(
+    feature = "nvidia-cuda",
+    target_arch = "x86_64",
+    any(windows, target_os = "linux")
+))]
+pub(crate) async fn run_nvidia(arguments: Arguments) -> Result<()> {
+    let inventory = nvidia::inventory()?
+        .into_iter()
+        .map(Device::Nvidia)
+        .collect();
+    run(arguments, inventory, "NVIDIA").await
+}
+
+async fn run(arguments: Arguments, inventory: Vec<Device>, vendor: &str) -> Result<()> {
     let uri = pool_uri(&arguments.pool)?;
-    let inventory = amd::inventory()?;
     let indices = arguments.devices.resolve(inventory.len())?;
     let multiple = indices.len() > 1;
-    let slots = indices
-        .iter()
-        .map(|&index| unique_slot(&inventory, index))
-        .collect();
-    let sensors = amd_telemetry::monitor(slots);
+    #[cfg(all(
+        feature = "nvidia-cuda",
+        target_arch = "x86_64",
+        any(windows, target_os = "linux")
+    ))]
+    for &index in &indices {
+        match &inventory[index] {
+            Device::Nvidia(device) => device.check()?,
+            #[cfg(all(windows, feature = "amd-opencl"))]
+            Device::Amd(_) => {}
+        }
+    }
+    #[cfg(all(windows, feature = "amd-opencl"))]
+    let sensors = matches!(inventory.first(), Some(Device::Amd(_))).then(|| {
+        let slots = indices
+            .iter()
+            .map(|&index| unique_slot(&inventory, index))
+            .collect();
+        amd_telemetry::monitor(slots)
+    });
     let mut workers = JoinSet::new();
     let mut rows = Vec::new();
     let (history, messages) = mpsc::unbounded_channel();
@@ -61,7 +164,7 @@ pub(crate) async fn run(arguments: Arguments) -> Result<()> {
         let completed = Arc::new(AtomicU64::new(0));
         rows.push(Row {
             index,
-            model: device.name.clone(),
+            model: device.name().to_owned(),
             worker,
             stats,
             completed: completed.clone(),
@@ -71,16 +174,24 @@ pub(crate) async fn run(arguments: Arguments) -> Result<()> {
         workers.spawn(supervise(device, uri.clone(), headers, progress, completed));
     }
     drop(history);
-    render(rows, sensors, messages).await
+    render(
+        rows,
+        vendor,
+        #[cfg(all(windows, feature = "amd-opencl"))]
+        sensors,
+        messages,
+    )
+    .await
 }
 
-fn unique_slot(inventory: &[GpuDevice], index: usize) -> Option<PciAddress> {
+#[cfg(all(windows, feature = "amd-opencl"))]
+fn unique_slot(inventory: &[Device], index: usize) -> Option<PciAddress> {
     // ADL does not provide a PCI domain. Avoid assigning a sensor when BDF is ambiguous.
-    let address = inventory[index].pci?;
+    let address = inventory[index].amd_pci()?;
     let key = address.adl_key()?;
     (inventory
         .iter()
-        .filter_map(|device| device.pci)
+        .filter_map(Device::amd_pci)
         .filter(|pci| (pci.bus, pci.device, pci.function) == key)
         .count()
         == 1)
@@ -96,7 +207,7 @@ fn name_for(base: &str, index: usize, multiple: bool) -> String {
 }
 
 async fn supervise(
-    device: GpuDevice,
+    device: Device,
     uri: Uri,
     headers: HeaderMap,
     mut progress: Progress,
@@ -106,14 +217,11 @@ async fn supervise(
     loop {
         progress.state(State::Initializing);
         let device = device.clone();
+        let completed = completed.clone();
         let result: Result<()> = async {
-            let gpu = tokio::task::spawn_blocking(move || GpuMiner::from_device(&device))
+            let backend = tokio::task::spawn_blocking(move || device.backend(completed))
                 .await
-                .context("AMD initialization thread failed")??;
-            let backend = Backend::Amd {
-                gpu: Arc::new(Mutex::new(gpu)),
-                completed: completed.clone(),
-            };
+                .context("GPU initialization thread failed")??;
             drive_device(&uri, &headers, &backend, &mut progress, retry_delay).await
         }
         .await;
@@ -179,7 +287,8 @@ async fn drive_device(
 
 async fn render(
     mut rows: Vec<Row>,
-    sensors: watch::Receiver<Vec<Sensors>>,
+    vendor: &str,
+    #[cfg(all(windows, feature = "amd-opencl"))] sensors: Option<watch::Receiver<Vec<Sensors>>>,
     mut messages: mpsc::UnboundedReceiver<String>,
 ) -> Result<()> {
     let mut display = Display::new();
@@ -200,9 +309,13 @@ async fn render(
             last_sample = now;
         }
         let total = rows.iter().map(|row| row.rate).sum();
-        let mut panel = vec![format!("AMD GPU | Total {:>12}", rate_label(total))];
+        let mut panel = vec![format!("{vendor} GPU | Total {:>12}", rate_label(total))];
         let mut active = Vec::new();
-        for (row, sensor) in rows.iter().zip(sensors.borrow().iter()) {
+        #[cfg(all(windows, feature = "amd-opencl"))]
+        let readings = sensors.as_ref().map(watch::Receiver::borrow);
+        #[cfg(all(windows, feature = "amd-opencl"))]
+        let mut readings = readings.iter().flat_map(|readings| readings.iter());
+        for row in &rows {
             let stats = row.stats.borrow();
             active.push(stats.job.as_ref().map_or_else(String::new, |job| {
                 let prefix = if multiple {
@@ -212,24 +325,32 @@ async fn render(
                 };
                 format!("{prefix}{}{}", job.headline(), job.confirmed())
             }));
-            panel.extend(render_row(row, &stats, *sensor, now));
+            panel.push(render_status(row, &stats, now));
+            #[cfg(all(windows, feature = "amd-opencl"))]
+            if let Some(sensor) = readings.next() {
+                panel.push(render_amd_sensors(*sensor));
+            }
         }
         display.refresh(now, &active, &panel, &mut messages)?;
     }
 }
 
-fn render_row(row: &Row, stats: &Statistics, sensors: Sensors, now: Instant) -> [String; 2] {
+fn render_status(row: &Row, stats: &Statistics, now: Instant) -> String {
     let state = stats.state.label(now);
-    let temperature = value(sensors.temperature.map(|v| format!("{v:.1}")), "°C");
     let shares = format!("+{}/-{}", stats.accepted, stats.rejected);
-    let status = format!(
+    format!(
         "GPU {} {} | {} | {state:<16} | {:>12} | {shares:>19}",
         row.index,
         row.model,
         row.worker,
         rate_label(row.rate),
-    );
-    let readings = format!(
+    )
+}
+
+#[cfg(all(windows, feature = "amd-opencl"))]
+fn render_amd_sensors(sensors: Sensors) -> String {
+    let temperature = value(sensors.temperature.map(|v| format!("{v:.1}")), "°C");
+    format!(
         "  T={temperature:>7} | Hot={:>7} | Load={:>4} | Core={:>8} | Mem={:>8} | VRAM={:>8} | ASIC={:>8} | Fan={:>8}",
         value(sensors.hotspot.map(|v| format!("{v:.0}")), "°C"),
         value(sensors.load, "%"),
@@ -238,8 +359,7 @@ fn render_row(row: &Row, stats: &Statistics, sensors: Sensors, now: Instant) -> 
         value(sensors.vram, "MB"),
         value(sensors.power.map(|v| format!("{v:.1}")), "W"),
         value(sensors.fan, "RPM")
-    );
-    [status, readings]
+    )
 }
 
 #[cfg(test)]

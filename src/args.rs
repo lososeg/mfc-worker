@@ -32,22 +32,39 @@ Usage: mfc-worker-amd -name NAME -wallet ADDRESS [-pool URL] [-device INDEX[,IND
 Double-dash option names are also accepted.
 ";
 
+#[cfg(all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux")))]
+pub const NVIDIA_HELP: &str = "\
+Usage: mfc-worker-nvidia -name NAME -wallet ADDRESS [-pool URL] [-device INDEX[,INDEX...]|all]
+       mfc-worker-nvidia -list-devices
+       mfc-worker-nvidia -self-test
+
+  -pool URL       Pool WebSocket URL (default: ws://127.0.0.1:8080/v1/work)
+  -name NAME      Worker name displayed by the pool
+  -wallet ADDRESS Public MFChain payout address or hex AccountId
+  -device LIST    NVIDIA CUDA GPU indices, such as 0,1, or all (default: 0)
+  -list-devices   List visible CUDA devices and their compute capability
+  -self-test      Verify GPU #0 against CPU SHA-256 without connecting to a pool
+  -help, -h       Show this help
+
+Double-dash option names are also accepted.
+";
+
 pub struct Arguments {
     pub pool: String,
     pub name: String,
     pub wallet: String,
     pub threads: NonZeroUsize,
-    #[cfg(all(windows, feature = "amd-opencl"))]
+    #[cfg(any(all(windows, feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
     pub devices: DeviceSelection,
 }
 
-#[cfg(all(windows, feature = "amd-opencl"))]
+#[cfg(any(all(windows, feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
 pub(crate) enum DeviceSelection {
     All,
     Indices(Vec<usize>),
 }
 
-#[cfg(all(windows, feature = "amd-opencl"))]
+#[cfg(any(all(windows, feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
 impl DeviceSelection {
     fn parse(value: &str) -> Result<Self> {
         if value.eq_ignore_ascii_case("all") {
@@ -56,19 +73,19 @@ impl DeviceSelection {
         let mut indices = Vec::new();
         for index in value.split(',') {
             let index = index.trim().parse::<usize>().context("-device expects non-negative indices or all")?;
-            ensure!(!indices.contains(&index), "duplicate AMD GPU index {index}");
+            ensure!(!indices.contains(&index), "duplicate GPU index {index}");
             indices.push(index);
         }
         Ok(Self::Indices(indices))
     }
 
     pub(crate) fn resolve(self, count: usize) -> Result<Vec<usize>> {
-        ensure!(count > 0, "no AMD GPUs to select");
+        ensure!(count > 0, "no GPUs to select");
         match self {
             Self::All => Ok((0..count).collect()),
             Self::Indices(indices) => {
                 if let Some(index) = indices.iter().find(|&&index| index >= count) {
-                    bail!("invalid AMD GPU index {index}, run -list-devices");
+                    bail!("invalid GPU index {index}, run -list-devices");
                 }
                 Ok(indices)
             }
@@ -81,12 +98,12 @@ impl Arguments {
         Self::parse_for(args, false)
     }
 
-    #[cfg(all(windows, feature = "amd-opencl"))]
-    pub fn parse_amd(args: impl IntoIterator<Item = String>) -> Result<Option<Self>> {
+    #[cfg(any(all(windows, feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+    pub fn parse_gpu(args: impl IntoIterator<Item = String>) -> Result<Option<Self>> {
         Self::parse_for(args, true)
     }
 
-    fn parse_for(args: impl IntoIterator<Item = String>, amd: bool) -> Result<Option<Self>> {
+    fn parse_for(args: impl IntoIterator<Item = String>, gpu: bool) -> Result<Option<Self>> {
         let (mut pool, mut name, mut wallet, mut parallelism) = (None, None, None, None);
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
@@ -94,9 +111,9 @@ impl Arguments {
                 "-pool" | "--pool" => &mut pool,
                 "-name" | "--name" => &mut name,
                 "-wallet" | "--wallet" => &mut wallet,
-                "-threads" | "--threads" if !amd => &mut parallelism,
-                #[cfg(all(windows, feature = "amd-opencl"))]
-                "-device" | "--device" if amd => &mut parallelism,
+                "-threads" | "--threads" if !gpu => &mut parallelism,
+                #[cfg(any(all(windows, feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+                "-device" | "--device" if gpu => &mut parallelism,
                 "-h" | "-help" | "--help" => return Ok(None),
                 _ => bail!("unknown argument: {flag}"),
             };
@@ -108,7 +125,7 @@ impl Arguments {
             *slot = Some(value);
         }
 
-        let threads = if amd {
+        let threads = if gpu {
             NonZeroUsize::MIN
         } else {
             parallelism.as_deref().map(str::parse).transpose()
@@ -121,8 +138,8 @@ impl Arguments {
             name: name.context("-name is required")?,
             wallet: wallet.context("-wallet is required")?,
             threads,
-            #[cfg(all(windows, feature = "amd-opencl"))]
-            devices: DeviceSelection::parse(if amd { parallelism.as_deref().unwrap_or("0") } else { "0" })?,
+            #[cfg(any(all(windows, feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+            devices: DeviceSelection::parse(if gpu { parallelism.as_deref().unwrap_or("0") } else { "0" })?,
         }))
     }
 }
@@ -158,9 +175,9 @@ mod tests {
         assert!(Arguments::parse(["-name", "rig", "-wallet", "account", "-threads", "0"].map(String::from)).is_err());
     }
 
-    #[cfg(all(windows, feature = "amd-opencl"))]
+    #[cfg(any(all(windows, feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
     #[test]
-    fn selects_amd_devices_and_rejects_invalid_ranges() {
+    fn selects_gpu_devices_and_rejects_invalid_ranges() {
         assert_eq!(DeviceSelection::parse("all").unwrap().resolve(2).unwrap(), [0, 1]);
         assert_eq!(DeviceSelection::parse("2,0").unwrap().resolve(3).unwrap(), [2, 0]);
         assert!(DeviceSelection::parse("0,2").unwrap().resolve(2).is_err());

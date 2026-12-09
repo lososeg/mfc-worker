@@ -1,6 +1,6 @@
 # mfc-worker
 
-Rust-клиент для майнинг-пулов MFChain, поддерживающих протокол `mfc-pool`. Воркер получает задания по WebSocket, перебирает `nonce` на CPU или AMD GPU и отправляет найденные шары. При смене задания воркер прекращает старый поиск по завершении текущей пачки вычислений.
+Rust-клиент для майнинг-пулов MFChain, поддерживающих протокол `mfc-pool`. Воркер получает задания по WebSocket, перебирает `nonce` на CPU, AMD GPU или NVIDIA GPU и отправляет найденные шары. При смене задания воркер прекращает старый поиск по завершении текущей пачки вычислений.
 
 Репозиторий содержит исходники клиента и протокола. Для подключения нужны адрес работающего пула, имя воркера и публичный адрес MFChain для учёта шар. Поддерживаются `mfcx1…`, `tmfcx1…` и 32-байтовый `AccountId` в формате `0x…`.
 
@@ -12,9 +12,10 @@ Rust-клиент для майнинг-пулов MFChain, поддержива
 |---|---|---|
 | Windows x64, CPU | `mfc-worker-windows-x64.zip` | `mfc-worker.exe` |
 | Windows x64, AMD GPU | `mfc-worker-amd-windows-x64.zip` | `mfc-worker-amd.exe` |
+| Windows x64, NVIDIA GPU | `mfc-worker-nvidia-windows-x64.zip` | `mfc-worker-nvidia.exe` |
 | Android ARM64, CPU | `mfc-worker-android-arm64.zip` | `mfc-worker` |
 
-GitHub Actions публикует три архива и их контрольные суммы после пуша тега версии. Сборки ветки `master` также выкладывают файлы на странице прогона. [Build worker release archives](https://github.com/lososeg/mfc-worker/actions/workflows/windows-x64.yml)
+GitHub Actions публикует архивы и их контрольные суммы после пуша тега версии. Сборки ветки `master` также выкладывают файлы на странице прогона. [Build worker release archives](https://github.com/lososeg/mfc-worker/actions/workflows/windows-x64.yml)
 
 ## Windows x64, CPU
 
@@ -55,6 +56,23 @@ Get-FileHash -Algorithm SHA256 .\mfc-worker-windows-x64.zip
 Внизу окна закреплена панель с общим хешрейтом, состоянием и показателями каждой карты. Драйвер AMD ADL передаёт доступные показания температуры GPU и горячей точки, загрузки GPU, частот, занятой VRAM, мощности чипа и оборотов вентилятора. Недоступные поля помечаются `N/A`. При перенаправлении в файл итоговые строки заданий записываются отдельно, а сводка датчиков выводится обычным текстом примерно раз в 10 секунд.
 
 Для сборки из исходников на Windows выполни `cargo build --release --features amd-opencl --bin mfc-worker-amd`. OpenCL загружается из драйвера при запуске, поэтому SDK для сборки не требуется.
+
+## NVIDIA GPU на Windows x64 и Linux x64
+
+Для готовой сборки Windows распакуй `mfc-worker-nvidia-windows-x64.zip` и следуй инструкции из архива. [Запуск из ZIP](docs/windows-nvidia-quick-start.txt)
+
+Для `mfc-worker-nvidia` нужна карта с CUDA Compute Capability 6.0 или выше и драйвер NVIDIA с поддержкой PTX из CUDA 12.4. Для сборки установи Rust, CUDA Toolkit 12.4 и добавь библиотеку NVRTC в путь поиска библиотек. На Windows добавь каталог `bin` CUDA Toolkit в `PATH`, на Linux добавь каталог `lib64` в путь загрузчика. Для запуска готового файла достаточно драйвера NVIDIA. [Список GPU и Compute Capability](https://developer.nvidia.com/cuda/gpus)
+
+```powershell
+cargo build --release --features nvidia-cuda --bin mfc-worker-nvidia
+.\target\release\mfc-worker-nvidia.exe -list-devices
+.\target\release\mfc-worker-nvidia.exe -self-test
+.\target\release\mfc-worker-nvidia.exe -pool 'ws://127.0.0.1:8080/v1/work' -name worker-nvidia-1 -wallet '<публичный адрес MFChain>' -device 0
+```
+
+На Linux путь к файлу — `./target/release/mfc-worker-nvidia`. По умолчанию используется карта `0`. Передай `-device 0,1` или `-device all`, чтобы запустить несколько карт. Пул получает отдельное соединение от каждой карты. Панель показывает хешрейт, состояние и число принятых и отклонённых шар по каждой карте.
+
+Команда `-self-test` проверяет результаты первой карты по CPU SHA-256 без подключения к пулу. Ядро SHA-256 адаптировано из оригинального майнера MFChain. [Исходное CUDA-ядро](https://github.com/PavelMuntyan/mfcoin-2/blob/9f569b518d74235d94c9fe80334b359aa0008afd/mining/cuda-sha256.cu)
 
 ## Запуск в Docker
 

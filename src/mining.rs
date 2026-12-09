@@ -23,6 +23,11 @@ pub(crate) enum Backend {
         gpu: Arc<std::sync::Mutex<crate::amd::GpuMiner>>,
         completed: Arc<std::sync::atomic::AtomicU64>,
     },
+    #[cfg(all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux")))]
+    Nvidia {
+        gpu: Arc<std::sync::Mutex<crate::nvidia::GpuMiner>>,
+        completed: Arc<std::sync::atomic::AtomicU64>,
+    },
 }
 
 pub struct MiningJob {
@@ -83,6 +88,14 @@ impl MiningJob {
                 let completed = completed.clone();
                 lanes.push(tokio::task::spawn_blocking(move || {
                     let mut gpu = gpu.lock().map_err(|_| anyhow::anyhow!("AMD GPU miner lock is poisoned"))?;
+                    gpu.search(&pre_hash, &share_target, range, &stopped, &completed, &send)
+                }));
+            }
+            #[cfg(all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux")))]
+            Backend::Nvidia { gpu, completed } => {
+                let (gpu, completed, stopped) = (gpu.clone(), completed.clone(), stopped.clone());
+                lanes.push(tokio::task::spawn_blocking(move || {
+                    let mut gpu = gpu.lock().map_err(|_| anyhow::anyhow!("NVIDIA GPU miner lock is poisoned"))?;
                     gpu.search(&pre_hash, &share_target, range, &stopped, &completed, &send)
                 }));
             }

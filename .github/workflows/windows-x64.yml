@@ -22,26 +22,44 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up CUDA 12.4 NVRTC
+        shell: pwsh
+        run: |
+          $package = 'cuda_nvrtc-windows-x86_64-12.4.99-archive'
+          $archive = Join-Path $env:RUNNER_TEMP "$package.zip"
+          $url = "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/windows-x86_64/$package.zip"
+          # NVIDIA CUDA 12.4.0 redistribution manifest
+          $expected = '807c060bbe5175d325d3334fd64fd73d01741a99c65a7460dda74588defdde2a'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+            throw 'CUDA NVRTC archive SHA-256 mismatch'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          Join-Path $env:RUNNER_TEMP "$package/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
       - name: Test on Windows x64
-        run: cargo test --workspace --features amd-opencl --target x86_64-pc-windows-msvc
+        run: cargo test --workspace --features amd-opencl,nvidia-cuda --target x86_64-pc-windows-msvc
 
-      - name: Build CPU and AMD executables
-        run: cargo build --release --features amd-opencl --bin mfc-worker --bin mfc-worker-amd --target x86_64-pc-windows-msvc
+      - name: Build CPU, AMD and NVIDIA executables
+        run: cargo build --release --features amd-opencl,nvidia-cuda --bin mfc-worker --bin mfc-worker-amd --bin mfc-worker-nvidia --target x86_64-pc-windows-msvc
 
-      - name: Check that both executables start
+      - name: Check that all Windows executables start
         shell: pwsh
         run: |
           ./target/x86_64-pc-windows-msvc/release/mfc-worker.exe -help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./target/x86_64-pc-windows-msvc/release/mfc-worker-amd.exe -help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./target/x86_64-pc-windows-msvc/release/mfc-worker-nvidia.exe -help
 
-      - name: Package CPU and AMD separately
+      - name: Package Windows workers separately
         shell: pwsh
         run: |
           $bin = 'target/x86_64-pc-windows-msvc/release'
           $packages = @{
             'mfc-worker-windows-x64.zip' = @("$bin/mfc-worker.exe", 'docs/windows-quick-start.txt')
             'mfc-worker-amd-windows-x64.zip' = @("$bin/mfc-worker-amd.exe", 'docs/windows-amd-quick-start.txt')
+            'mfc-worker-nvidia-windows-x64.zip' = @("$bin/mfc-worker-nvidia.exe", 'docs/windows-nvidia-quick-start.txt')
           }
           foreach ($archive in $packages.Keys) {
             Compress-Archive -LiteralPath $packages[$archive] -DestinationPath $archive -ErrorAction Stop
@@ -74,6 +92,20 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: mfc-worker-amd-windows-x64.zip.sha256
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload Windows NVIDIA ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: mfc-worker-nvidia-windows-x64.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload Windows NVIDIA ZIP checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: mfc-worker-nvidia-windows-x64.zip.sha256
           archive: false
           if-no-files-found: error
 
@@ -161,6 +193,7 @@ jobs:
           archives=(
             mfc-worker-windows-x64.zip
             mfc-worker-amd-windows-x64.zip
+            mfc-worker-nvidia-windows-x64.zip
             mfc-worker-android-arm64.zip
           )
           checksums=()
