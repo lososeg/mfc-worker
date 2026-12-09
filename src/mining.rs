@@ -38,6 +38,16 @@ pub(crate) struct Measurements {
     pub elapsed: Duration,
 }
 
+impl Measurements {
+    pub(crate) fn hashrate(&self) -> f64 {
+        if self.elapsed.is_zero() {
+            0.0
+        } else {
+            self.hashes as f64 / self.elapsed.as_secs_f64()
+        }
+    }
+}
+
 impl MiningJob {
     pub fn start(
         id: u64,

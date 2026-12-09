@@ -12,3 +12,8 @@ mfc-worker CPU for Windows x64
 
 The executable runs without Rust or Docker. Set -threads to choose how many
 CPU threads to use. The default is 1. Only a public wallet address is required.
+
+Current and completed jobs appear above the CPU panel. The panel shows CPU
+temperature, load, clock frequency and memory usage. CPU temperature depends
+on readings exposed by Windows or an active hardware monitor. An ACPI zone
+reading appears separately. Unavailable readings are marked N/A.

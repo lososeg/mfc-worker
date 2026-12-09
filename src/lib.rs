@@ -1,7 +1,6 @@
 use std::{
     env,
     future::pending,
-    io::{self, IsTerminal},
     time::{Duration, Instant as StdInstant},
 };
 
@@ -13,7 +12,7 @@ use mfc_pool_protocol::{
 };
 use tokio::{
     net::TcpStream,
-    time::{error::Elapsed, interval_at, sleep_until, timeout, Instant, MissedTickBehavior},
+    time::{error::Elapsed, interval, interval_at, sleep_until, timeout, Instant, MissedTickBehavior},
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
@@ -25,6 +24,8 @@ use tokio_tungstenite::{
 };
 
 mod args;
+mod console;
+mod cpu_telemetry;
 #[cfg(all(windows, feature = "amd-opencl"))]
 mod amd;
 #[cfg(all(windows, feature = "amd-opencl"))]
@@ -34,8 +35,9 @@ mod multi_gpu;
 mod mining;
 mod progress;
 
+use console::{Display, rate_label, value};
 use mining::{Backend, MiningJob};
-use progress::{Progress, SessionProgress};
+use progress::{Progress, State};
 
 const PAYOUT_ADDRESS_HEADER: &str = "x-payout-address";
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
@@ -94,22 +96,45 @@ fn worker_headers(worker: &str, wallet: &str) -> Result<HeaderMap> {
 
 async fn run(arguments: args::Arguments, backend: Backend) -> Result<()> {
     let args::Arguments { pool, name: worker, wallet, threads, .. } = arguments;
-    tracing_subscriber::fmt().with_ansi(false).init();
     let uri = pool_uri(&pool)?;
     let headers = worker_headers(&worker, &wallet)?;
-
-    let stdout = io::stdout();
-    let interactive = stdout.is_terminal();
-    let mut progress = Progress::new(stdout, interactive);
-    let mut retries = 0;
-
+    let (history, mut messages) = tokio::sync::mpsc::unbounded_channel();
+    let (mut progress, stats) = Progress::new(None, history);
+    let sensors = cpu_telemetry::monitor();
+    let session = drive_cpu(&uri, &headers, &backend, &mut progress);
+    tokio::pin!(session);
+    let mut display = Display::new();
+    let mut timer = interval(Duration::from_millis(200));
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
+        let result = tokio::select! {
+            result = &mut session => Some(result),
+            _ = timer.tick() => None,
+        };
+        let now = Instant::now();
+        let stats = stats.borrow();
+        let active = [stats.job.as_ref().map_or_else(String::new, |job| {
+            format!("{}{}", job.headline(), job.confirmed())
+        })];
+        let panel = cpu_panel(&worker, threads.get(), &stats, *sensors.borrow(), now);
+        display.refresh(now, &active, &panel, &mut messages)?;
+        if let Some(result) = result {
+            return result;
+        }
+    }
+}
+
+async fn drive_cpu(uri: &Uri, headers: &HeaderMap, backend: &Backend, progress: &mut Progress) -> Result<()> {
+    let mut retries = 0;
+    loop {
+        progress.state(State::Connecting);
         let attempted_at = Instant::now();
-        let (reason, retry_from) = match connect_pool(&uri, &headers).await {
+        let (reason, retry_from) = match connect_pool(uri, headers).await {
             Ok(socket) => {
                 retries = 0;
-                tracing::info!(worker, threads = threads.get(), "Connected to pool");
-                let reason = run_session(socket, &backend, &mut progress).await?;
+                progress.state(State::Waiting);
+                progress.notice(String::from("Connected to pool"));
+                let reason = run_session(socket, backend, progress).await?;
                 (reason, Instant::now())
             }
             Err(error) if matches!(error.downcast_ref::<WebSocketError>(), Some(WebSocketError::Url(_))) => {
@@ -119,14 +144,51 @@ async fn run(arguments: args::Arguments, backend: Backend) -> Result<()> {
         };
         let next_retry = retry_from + retry_delay(retries);
         retries = (retries + 1).min(QUICK_RETRIES);
-        let remaining = next_retry.saturating_duration_since(Instant::now());
-        tracing::warn!(
-            reason = %format_args!("{reason:#}"),
-            "Нет соединения с пулом. Следующая попытка через {} с",
-            remaining.as_secs_f64().ceil() as u64,
-        );
+        progress.state(State::Retrying {
+            until: next_retry,
+            gpu_error: false,
+            error: format!("{reason:#}"),
+        });
         sleep_until(next_retry).await;
     }
+}
+
+fn cpu_panel(
+    worker: &str,
+    threads: usize,
+    stats: &progress::Statistics,
+    readings: cpu_telemetry::Sensors,
+    now: Instant,
+) -> Vec<String> {
+    let state = stats.state.label(now);
+    let shares = format!("+{}/-{}", stats.accepted, stats.rejected);
+    let hashrate = stats.last_rate.map_or_else(|| String::from("N/A"), rate_label);
+    let status = format!("CPU | {worker} | Threads={threads} | {state:<16} | Last job={hashrate:>12} | {shares:>19}");
+    let measurements = format!(
+        "T CPU={:>7} | Load={:>4} | Clock={:>8} | RAM={:>4}",
+        value(readings.cpu_temperature.map(|c| format!("{c:.1}")), "°C"),
+        value(readings.load.map(|percent| format!("{percent:.0}")), "%"),
+        value(readings.clock_mhz, "MHz"),
+        value(readings.memory_percent.map(|percent| format!("{percent:.0}")), "%"),
+    );
+    #[cfg(windows)]
+    {
+        let zone = value(readings.thermal_zone.map(|c| format!("{c:.1}")), "°C");
+        vec![status, format!("{measurements} | ACPI zone={zone:>7}")]
+    }
+    #[cfg(target_os = "android")]
+    {
+        let temperature = value(readings.battery_temperature.map(|c| format!("{c:.1}")), "°C");
+        let charge = value(readings.battery_percent, "%");
+        let thermal = readings.thermal_status.unwrap_or("N/A");
+        vec![
+            status,
+            measurements,
+            format!("Battery T={temperature:>7} | Charge={charge:>4} | Thermal={thermal:<9}"),
+        ]
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
+    vec![status, measurements]
 }
 
 fn retry_delay(queued_retries: u8) -> Duration {
@@ -151,7 +213,7 @@ async fn connect_pool(uri: &Uri, headers: &HeaderMap) -> Result<PoolSocket> {
 async fn run_session(
     mut socket: PoolSocket,
     backend: &Backend,
-    progress: &mut impl SessionProgress,
+    progress: &mut Progress,
 ) -> Result<anyhow::Error> {
     let mut active = None;
     let mut heartbeat = interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
@@ -176,13 +238,13 @@ async fn run_session(
                                 job_id, decode_hash(&template.pre_hash)?, decode_hash(&share_target)?,
                                 start..=end, backend, received_at,
                             ));
-                            progress.start(job_id, block_height, nonce_count)?;
+                            progress.start(job_id, block_height, nonce_count);
                         }
                         ServerMessage::Idle => {
                             if let Some(stats) = finish_active_job(&mut active, progress).await? {
                                 send_worker_message(&mut socket, stats).await?;
                             }
-                            progress.idle()?;
+                            progress.finish();
                         }
                         ServerMessage::ShareResult { job_id, outcome, .. } => {
                             progress.record_result(job_id, outcome);
@@ -204,7 +266,7 @@ async fn run_session(
                 (job_id, share) = next_share(&mut active) => {
                     let message = match share {
                         Some(nonce) => {
-                            progress.found_share()?;
+                            progress.found_share();
                             WorkerMessage::SubmitShare { job_id, nonce: nonce.to_string() }
                         }
                         None => {
@@ -220,20 +282,19 @@ async fn run_session(
         }
     }.await;
     let mining_result = finish_active_job(&mut active, progress).await;
-    let output_result = progress.finish();
+    progress.finish();
     let reason = match session {
         Ok(reason) => reason,
         Err(error) if error.is::<WebSocketError>() || error.is::<Elapsed>() => error,
         Err(error) => return Err(error),
     };
     mining_result?;
-    output_result.context("could not write final job progress")?;
     Ok(reason)
 }
 
 async fn finish_active_job(
     active: &mut Option<MiningJob>,
-    progress: &mut impl SessionProgress,
+    progress: &mut Progress,
 ) -> Result<Option<WorkerMessage>> {
     if let Some(job) = active.take() {
         let job_id = job.id;
@@ -292,7 +353,8 @@ mod tests {
             }
         });
 
-        let mut progress = Progress::new(Vec::new(), false);
+        let (messages, _output) = tokio::sync::mpsc::unbounded_channel();
+        let (mut progress, _) = Progress::new(None, messages);
         for _ in 0..2 {
             let socket = connect_pool(&uri, &HeaderMap::new()).await.unwrap();
             timeout(SOCKET_TIMEOUT, run_session(socket, &Backend::Cpu(std::num::NonZeroUsize::MIN), &mut progress))
@@ -322,7 +384,8 @@ mod tests {
             socket.send(Message::Close(None)).await.unwrap();
         });
 
-        let mut progress = Progress::new(Vec::new(), false);
+        let (messages, _output) = tokio::sync::mpsc::unbounded_channel();
+        let (mut progress, _) = Progress::new(None, messages);
         let socket = connect_pool(&uri, &HeaderMap::new()).await.unwrap();
         timeout(SOCKET_TIMEOUT, run_session(socket, &Backend::Cpu(std::num::NonZeroUsize::MIN), &mut progress))
             .await.unwrap().unwrap();
@@ -360,7 +423,8 @@ mod tests {
             assert!(matches!(receive_worker(&mut socket).await, WorkerMessage::NextRange { job_id: 1 }));
             socket.send(Message::Close(None)).await.unwrap();
         });
-        let mut progress = Progress::new(Vec::new(), false);
+        let (messages, _output) = tokio::sync::mpsc::unbounded_channel();
+        let (mut progress, _) = Progress::new(None, messages);
         let socket = connect_pool(&uri, &HeaderMap::new()).await.unwrap();
         timeout(SOCKET_TIMEOUT, run_session(socket, &backend, &mut progress)).await.unwrap().unwrap();
         server.await.unwrap();

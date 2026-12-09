@@ -1,0 +1,251 @@
+use std::{
+    io::{self, BufWriter, IsTerminal, Write},
+    time::Duration,
+};
+
+use crossterm::{
+    cursor, queue,
+    style::Print,
+    terminal::{self, Clear, ClearType},
+};
+use tokio::{sync::mpsc, time::Instant};
+
+pub(crate) struct Display {
+    terminal: bool,
+    output: BufWriter<io::Stdout>,
+    console: Console,
+    last_snapshot: Option<Instant>,
+}
+
+impl Display {
+    pub(crate) fn new() -> Self {
+        let stdout = io::stdout();
+        let terminal = stdout.is_terminal();
+        #[cfg(windows)]
+        let terminal = terminal && crossterm::ansi_support::supports_ansi();
+        #[cfg(unix)]
+        let terminal = terminal && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
+        Self {
+            terminal,
+            output: BufWriter::new(stdout),
+            console: Console::default(),
+            last_snapshot: None,
+        }
+    }
+
+    pub(crate) fn refresh(
+        &mut self,
+        now: Instant,
+        active: &[String],
+        panel: &[String],
+        messages: &mut mpsc::UnboundedReceiver<String>,
+    ) -> io::Result<()> {
+        let mut received = Vec::new();
+        while let Ok(message) = messages.try_recv() {
+            received.push(message);
+        }
+        if self.terminal {
+            if let Ok((width, height)) = terminal::size() {
+                if let Some(frame) = terminal_frame(width, height, active, panel) {
+                    return self
+                        .console
+                        .draw(&mut self.output, width, height, frame, &received);
+                }
+            }
+        }
+        self.console.frame.clear();
+        for line in received {
+            writeln!(self.output, "{line}")?;
+        }
+        if self
+            .last_snapshot
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(10))
+        {
+            for line in panel {
+                writeln!(self.output, "{}", line.trim_end())?;
+            }
+            self.last_snapshot = Some(now);
+        }
+        self.output.flush()
+    }
+}
+
+#[derive(Default)]
+struct Console {
+    width: u16,
+    top: u16,
+    frame: Vec<String>,
+}
+
+impl Console {
+    fn draw(
+        &mut self,
+        output: &mut impl Write,
+        width: u16,
+        height: u16,
+        frame: Vec<String>,
+        history: &[String],
+    ) -> io::Result<()> {
+        let bottom = height - 1;
+        let top = bottom - frame.len() as u16;
+        if self.frame.is_empty() {
+            // Give the view room without clearing the shell's previous scrollback.
+            write!(output, "{}", "\r\n".repeat(usize::from(height)))?;
+            output.flush()?;
+        } else if top > self.top {
+            queue!(
+                output,
+                cursor::MoveTo(0, self.top),
+                Clear(ClearType::FromCursorDown)
+            )?;
+        }
+
+        if history.is_empty() {
+            for (row, line) in frame.iter().enumerate() {
+                if width != self.width || top != self.top || self.frame.get(row) != Some(line) {
+                    queue!(
+                        output,
+                        cursor::MoveTo(0, top + row as u16),
+                        Clear(ClearType::CurrentLine),
+                        Print(line)
+                    )?;
+                }
+            }
+        } else {
+            // Write finished jobs before redrawing the live lines. The extra newlines scroll
+            // the finished history up in the main buffer and leave the panel at the same rows.
+            queue!(
+                output,
+                cursor::MoveTo(0, top),
+                Clear(ClearType::FromCursorDown)
+            )?;
+            for line in wrap_rows(history, usize::from(width - 1))
+                .iter()
+                .chain(&frame)
+            {
+                queue!(output, Print(line), Print("\r\n"))?;
+            }
+        }
+        queue!(output, cursor::MoveTo(0, bottom))?;
+        output.flush()?;
+        self.width = width;
+        self.top = top;
+        self.frame = frame;
+        Ok(())
+    }
+}
+
+fn terminal_frame(
+    width: u16,
+    height: u16,
+    active: &[String],
+    panel: &[String],
+) -> Option<Vec<String>> {
+    if width < 35 {
+        return None;
+    }
+    let width = usize::from(width - 1);
+    let panel = wrap_rows(panel, width);
+    // Reserve the same number of rows per card even when a card is waiting for work.
+    let max_active = "GPU 255 | Блок #4294967295 | Nonce: 18.45E | Найдено шар: 4294967296 | Принято: 4294967296".to_owned();
+    let rows_per_card = wrap_rows(&[max_active], width).len();
+    let mut frame = Vec::new();
+    for job in active {
+        let mut lines = wrap_rows(std::slice::from_ref(job), width);
+        lines.resize(lines.len().max(rows_per_card), String::new());
+        frame.extend(lines);
+    }
+    frame.push(String::new());
+    frame.extend(panel);
+    (frame.len() + 1 < usize::from(height)).then_some(frame)
+}
+
+pub(crate) fn value<T: std::fmt::Display>(data: Option<T>, unit: &str) -> String {
+    data.map_or_else(|| "N/A".into(), |value| format!("{value}{unit}"))
+}
+
+fn wrap_rows(rows: &[String], width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for row in rows {
+        let mut line = String::new();
+        for field in row.split(" | ") {
+            let field: String = field
+                .chars()
+                .map(|c| {
+                    if matches!(c, '°' | 'А'..='я' | 'Ё' | 'ё') || (c.is_ascii() && !c.is_control())
+                    {
+                        c
+                    } else {
+                        '?'
+                    }
+                })
+                .collect();
+            if !line.is_empty() {
+                if line.chars().count() + 3 + field.chars().count() <= width {
+                    line.push_str(" | ");
+                } else {
+                    lines.push(std::mem::replace(&mut line, String::from("  ")));
+                }
+            }
+            for c in field.chars() {
+                if line.chars().count() == width {
+                    lines.push(std::mem::replace(&mut line, String::from("  ")));
+                }
+                line.push(c);
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+pub(crate) fn rate_label(rate: f64) -> String {
+    for (scale, unit) in [(1e9, "GH/s"), (1e6, "MH/s"), (1e3, "kH/s")] {
+        if rate >= scale {
+            return format!("{:.2}{unit}", rate / scale);
+        }
+    }
+    format!("{rate:.0}H/s")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_wraps_without_discarding_sensor_values() {
+        let rows = vec!["GPU 0 AMD Radeon RX 480 | T=70.0°C | Hot=N/A | Fan=2216RPM".into()];
+        assert_eq!(
+            wrap_rows(&rows, 35),
+            [
+                "GPU 0 AMD Radeon RX 480 | T=70.0°C",
+                "  Hot=N/A | Fan=2216RPM"
+            ]
+        );
+    }
+
+    #[test]
+    fn panel_stays_below_the_same_rows_with_one_or_two_active_cards() {
+        let panel = [
+            "AMD GPU | Total 320.00MH/s".into(),
+            "GPU 0 | T=70.0°C".into(),
+            "GPU 1 | T=68.0°C".into(),
+        ];
+        let job = "GPU 0 | Блок #167528 | Nonce: 4.29B | Найдено шар: 14 | Принято: 13";
+        let another_job = "GPU 1 | Блок #167528 | Nonce: 134.22M | Найдено шар: 8 | Принято: 7";
+        for width in [40, 80, 120] {
+            let waiting =
+                terminal_frame(width, 24, &[String::new(), String::new()], &panel).unwrap();
+            let mining = terminal_frame(width, 24, &[job.into(), String::new()], &panel).unwrap();
+            let both =
+                terminal_frame(width, 24, &[job.into(), another_job.into()], &panel).unwrap();
+            let wrapped_panel = wrap_rows(&panel, usize::from(width - 1));
+            assert_eq!(waiting.len(), mining.len());
+            assert_eq!(mining.len(), both.len());
+            assert!(mining.ends_with(&wrapped_panel));
+            assert!(both.ends_with(&wrapped_panel));
+            assert!(mining.iter().any(|line| line.contains("Блок #167528")));
+            assert!(mining.iter().any(|line| line.contains("Принято: 13")));
+        }
+    }
+}

@@ -1,5 +1,4 @@
 use std::{
-    io::{self, IsTerminal, Write},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -8,14 +7,8 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use crossterm::{
-    cursor, queue,
-    style::Print,
-    terminal::{self, Clear, ClearType},
-};
-use mfc_pool_protocol::ShareOutcome;
 use tokio::{
-    sync::watch,
+    sync::{mpsc, watch},
     task::JoinSet,
     time::{self, Instant, MissedTickBehavior},
 };
@@ -30,77 +23,12 @@ use crate::{
     amd_telemetry::{self, Sensors},
     args::Arguments,
     connect_pool,
-    mining::{Backend, Measurements},
+    console::{Display, rate_label, value},
+    mining::Backend,
     pool_uri,
-    progress::SessionProgress,
+    progress::{Progress, State, Statistics},
     retry_delay, run_session, worker_headers,
 };
-
-enum State {
-    Initializing,
-    Connecting,
-    Waiting,
-    Mining(u32),
-    Retrying {
-        until: Instant,
-        gpu_error: bool,
-        error: String,
-    },
-}
-
-struct Statistics {
-    state: State,
-    accepted: u64,
-    rejected: u64,
-}
-
-struct GpuProgress(watch::Sender<Statistics>);
-
-impl GpuProgress {
-    fn new() -> (Self, watch::Receiver<Statistics>) {
-        let (sender, receiver) = watch::channel(Statistics {
-            state: State::Initializing,
-            accepted: 0,
-            rejected: 0,
-        });
-        (Self(sender), receiver)
-    }
-
-    fn state(&mut self, state: State) {
-        self.0.send_modify(|stats| stats.state = state);
-    }
-}
-
-impl SessionProgress for GpuProgress {
-    fn start(&mut self, _id: u64, height: u32, _nonce_count: u128) -> io::Result<()> {
-        self.state(State::Mining(height));
-        Ok(())
-    }
-
-    fn found_share(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn record_result(&mut self, _id: u64, outcome: ShareOutcome) {
-        self.0.send_modify(|stats| match outcome {
-            ShareOutcome::Accepted { .. } => stats.accepted = stats.accepted.saturating_add(1),
-            ShareOutcome::Rejected { .. } => stats.rejected = stats.rejected.saturating_add(1),
-        });
-    }
-
-    fn record_measurements(&mut self, _measurements: Measurements) {
-        self.state(State::Waiting);
-    }
-
-    fn finish(&mut self) -> io::Result<()> {
-        self.idle()
-    }
-
-    fn idle(&mut self) -> io::Result<()> {
-        self.state(State::Waiting);
-        Ok(())
-    }
-}
 
 struct Row {
     index: usize,
@@ -109,6 +37,7 @@ struct Row {
     stats: watch::Receiver<Statistics>,
     completed: Arc<AtomicU64>,
     previous: u64,
+    rate: f64,
 }
 
 pub(crate) async fn run(arguments: Arguments) -> Result<()> {
@@ -123,11 +52,12 @@ pub(crate) async fn run(arguments: Arguments) -> Result<()> {
     let sensors = amd_telemetry::monitor(slots);
     let mut workers = JoinSet::new();
     let mut rows = Vec::new();
+    let (history, messages) = mpsc::unbounded_channel();
     for index in indices {
         let device = inventory[index].clone();
         let worker = name_for(&arguments.name, index, multiple);
         let headers = worker_headers(&worker, &arguments.wallet)?;
-        let (progress, stats) = GpuProgress::new();
+        let (progress, stats) = Progress::new(multiple.then_some(index), history.clone());
         let completed = Arc::new(AtomicU64::new(0));
         rows.push(Row {
             index,
@@ -136,10 +66,12 @@ pub(crate) async fn run(arguments: Arguments) -> Result<()> {
             stats,
             completed: completed.clone(),
             previous: 0,
+            rate: 0.0,
         });
         workers.spawn(supervise(device, uri.clone(), headers, progress, completed));
     }
-    render(rows, sensors).await
+    drop(history);
+    render(rows, sensors, messages).await
 }
 
 fn unique_slot(inventory: &[GpuDevice], index: usize) -> Option<PciAddress> {
@@ -167,7 +99,7 @@ async fn supervise(
     device: GpuDevice,
     uri: Uri,
     headers: HeaderMap,
-    mut progress: GpuProgress,
+    mut progress: Progress,
     completed: Arc<AtomicU64>,
 ) {
     let mut failures = 0;
@@ -201,7 +133,7 @@ async fn drive_device(
     uri: &Uri,
     headers: &HeaderMap,
     backend: &Backend,
-    progress: &mut GpuProgress,
+    progress: &mut Progress,
     delay: fn(u8) -> Duration,
 ) -> Result<()> {
     let mut retries = 0;
@@ -245,107 +177,60 @@ async fn drive_device(
     }
 }
 
-async fn render(mut rows: Vec<Row>, sensors: watch::Receiver<Vec<Sensors>>) -> Result<()> {
-    let mut output = io::stdout();
-    let mut timer = time::interval(Duration::from_secs(1));
+async fn render(
+    mut rows: Vec<Row>,
+    sensors: watch::Receiver<Vec<Sensors>>,
+    mut messages: mpsc::UnboundedReceiver<String>,
+) -> Result<()> {
+    let mut display = Display::new();
+    let multiple = rows.len() > 1;
+    let mut timer = time::interval(Duration::from_millis(200));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut lines = 0;
-    let mut polls = 0;
-    let mut previous = Instant::now();
+    let mut last_sample = Instant::now();
     loop {
         timer.tick().await;
-        polls += 1;
         let now = Instant::now();
-        let elapsed = now
-            .saturating_duration_since(previous)
-            .as_secs_f64()
-            .max(0.001);
-        previous = now;
-        let current = sensors.borrow().clone();
-        let mut total = 0.0;
-        let mut snapshot = Vec::with_capacity(rows.len() + 1);
-        for (row, sensor) in rows.iter_mut().zip(current) {
-            let hashes = row.completed.load(Ordering::Relaxed);
-            let rate = hashes.wrapping_sub(row.previous) as f64 / elapsed;
-            row.previous = hashes;
-            total += rate;
-            snapshot.push(render_row(row, sensor, rate, now));
+        let elapsed = now.saturating_duration_since(last_sample);
+        if elapsed >= Duration::from_secs(1) {
+            for row in &mut rows {
+                let hashes = row.completed.load(Ordering::Relaxed);
+                row.rate = hashes.wrapping_sub(row.previous) as f64 / elapsed.as_secs_f64();
+                row.previous = hashes;
+            }
+            last_sample = now;
         }
-        snapshot.insert(0, format!("AMD GPU | Total {}", rate_label(total)));
-        let screen = if output.is_terminal() {
-            terminal::size().ok().filter(|&(width, _)| width >= 35)
-        } else {
-            None
-        };
-        let frame = screen.and_then(|(width, height)| {
-            let frame = wrap_rows(&snapshot, usize::from(width) - 1);
-            (frame.len() < usize::from(height) && lines < height).then_some(frame)
-        });
-        if let Some(frame) = frame {
-            let current_lines = frame.len() as u16;
-            if lines > 0 {
-                queue!(output, cursor::MoveUp(lines))?;
-            }
-            for index in 0..lines.max(current_lines) {
-                queue!(
-                    output,
-                    cursor::MoveToColumn(0),
-                    Clear(ClearType::CurrentLine)
-                )?;
-                if let Some(line) = frame.get(usize::from(index)) {
-                    queue!(output, Print(line))?;
-                }
-                queue!(output, Print("\r\n"))?;
-            }
-            if current_lines < lines {
-                queue!(output, cursor::MoveUp(lines - current_lines))?;
-            }
-            lines = current_lines;
-        } else if polls == 1 || polls % 10 == 0 {
-            for line in snapshot {
-                writeln!(output, "{line}")?;
-            }
-            lines = 0;
-        } else {
-            continue;
+        let total = rows.iter().map(|row| row.rate).sum();
+        let mut panel = vec![format!("AMD GPU | Total {:>12}", rate_label(total))];
+        let mut active = Vec::new();
+        for (row, sensor) in rows.iter().zip(sensors.borrow().iter()) {
+            let stats = row.stats.borrow();
+            active.push(stats.job.as_ref().map_or_else(String::new, |job| {
+                let prefix = if multiple {
+                    format!("GPU {} | ", row.index)
+                } else {
+                    String::new()
+                };
+                format!("{prefix}{}{}", job.headline(), job.confirmed())
+            }));
+            panel.extend(render_row(row, &stats, *sensor, now));
         }
-        output.flush()?;
+        display.refresh(now, &active, &panel, &mut messages)?;
     }
 }
 
-fn render_row(row: &Row, sensors: Sensors, rate: f64, now: Instant) -> String {
-    let stats = row.stats.borrow();
-    let (state, error) = match &stats.state {
-        State::Initializing => ("initializing".into(), None),
-        State::Connecting => ("connecting".into(), None),
-        State::Waiting => ("awaiting job".into(), None),
-        State::Mining(height) => (format!("#{height}"), None),
-        State::Retrying {
-            until,
-            gpu_error,
-            error,
-        } => {
-            let what = if *gpu_error {
-                "worker error"
-            } else {
-                "offline"
-            };
-            let seconds = until.saturating_duration_since(now).as_secs_f64().ceil() as u64;
-            (format!("{what} {seconds}s"), Some(error.as_str()))
-        }
-    };
+fn render_row(row: &Row, stats: &Statistics, sensors: Sensors, now: Instant) -> [String; 2] {
+    let state = stats.state.label(now);
     let temperature = value(sensors.temperature.map(|v| format!("{v:.1}")), "°C");
-    let mut line = format!(
-        "GPU {} {} | {} | {state} | {} | +{}/-{} | T={temperature}",
+    let shares = format!("+{}/-{}", stats.accepted, stats.rejected);
+    let status = format!(
+        "GPU {} {} | {} | {state:<16} | {:>12} | {shares:>19}",
         row.index,
         row.model,
         row.worker,
-        rate_label(rate),
-        stats.accepted,
-        stats.rejected
+        rate_label(row.rate),
     );
-    line.push_str(&format!(
-        " | Hot={} | Load={} | Core={} | Mem={} | VRAM={} | ASIC={} | Fan={}",
+    let readings = format!(
+        "  T={temperature:>7} | Hot={:>7} | Load={:>4} | Core={:>8} | Mem={:>8} | VRAM={:>8} | ASIC={:>8} | Fan={:>8}",
         value(sensors.hotspot.map(|v| format!("{v:.0}")), "°C"),
         value(sensors.load, "%"),
         value(sensors.core.map(|v| format!("{v:.0}")), "MHz"),
@@ -353,66 +238,17 @@ fn render_row(row: &Row, sensors: Sensors, rate: f64, now: Instant) -> String {
         value(sensors.vram, "MB"),
         value(sensors.power.map(|v| format!("{v:.1}")), "W"),
         value(sensors.fan, "RPM")
-    ));
-    if let Some(error) = error {
-        line.push_str(&format!(" | {}", error.replace(['\r', '\n'], " ")));
-    }
-    line
-}
-
-fn value<T: std::fmt::Display>(data: Option<T>, unit: &str) -> String {
-    data.map_or_else(|| "N/A".into(), |value| format!("{value}{unit}"))
-}
-
-fn wrap_rows(rows: &[String], width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for row in rows {
-        let mut line = String::new();
-        for field in row.split(" | ") {
-            let field: String = field
-                .chars()
-                .map(|c| {
-                    if c == '°' || (c.is_ascii() && !c.is_control()) {
-                        c
-                    } else {
-                        '?'
-                    }
-                })
-                .collect();
-            if !line.is_empty() {
-                if line.chars().count() + 3 + field.chars().count() <= width {
-                    line.push_str(" | ");
-                } else {
-                    lines.push(std::mem::replace(&mut line, String::from("  ")));
-                }
-            }
-            for c in field.chars() {
-                if line.chars().count() == width {
-                    lines.push(std::mem::replace(&mut line, String::from("  ")));
-                }
-                line.push(c);
-            }
-        }
-        lines.push(line);
-    }
-    lines
-}
-
-fn rate_label(rate: f64) -> String {
-    for (scale, unit) in [(1e9, "GH/s"), (1e6, "MH/s"), (1e3, "kH/s")] {
-        if rate >= scale {
-            return format!("{:.2}{unit}", rate / scale);
-        }
-    }
-    format!("{rate:.0}H/s")
+    );
+    [status, readings]
 }
 
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
 
+    use crate::mining::Measurements;
     use futures_util::SinkExt;
-    use mfc_pool_protocol::{WORKER_HEADER, WorkerMessage};
+    use mfc_pool_protocol::{ShareOutcome, WORKER_HEADER, WorkerMessage};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message;
 
@@ -423,14 +259,45 @@ mod tests {
     };
 
     #[test]
-    fn console_wraps_without_discarding_sensor_values() {
-        let rows = vec!["GPU 0 AMD Radeon RX 480 | T=70.0°C | Hot=N/A | Fan=2216RPM".into()];
+    fn gpu_keeps_each_jobs_nonces_and_confirmations_separate() {
+        let (history, mut messages) = mpsc::unbounded_channel();
+        let (mut gpu, stats) = Progress::new(Some(1), history);
+        gpu.start(1, 100, 4_000_000);
+        gpu.found_share();
+        gpu.record_measurements(Measurements {
+            hashes: 2_000_000,
+            elapsed: Duration::from_secs(2),
+        });
+        gpu.record_result(
+            1,
+            ShareOutcome::Accepted {
+                meets_network_target: false,
+            },
+        );
         assert_eq!(
-            wrap_rows(&rows, 35),
-            [
-                "GPU 0 AMD Radeon RX 480 | T=70.0°C",
-                "  Hot=N/A | Fan=2216RPM"
-            ]
+            stats.borrow().job.as_ref().unwrap().confirmed(),
+            " | Принято: 1"
+        );
+
+        gpu.start(2, 101, 100);
+        gpu.record_result(
+            1,
+            ShareOutcome::Accepted {
+                meets_network_target: false,
+            },
+        );
+        assert_eq!(
+            stats.borrow().job.as_ref().unwrap().confirmed(),
+            " | Принято: 0"
+        );
+        assert_eq!(
+            messages.try_recv().unwrap(),
+            "GPU 1 | Блок #100 | Nonce: 4M | Найдено шар: 1 | Обработано nonce: 2M | Хешрейт: 1.00 MH/s | Принято: 1",
+        );
+        gpu.finish();
+        assert_eq!(
+            messages.try_recv().unwrap(),
+            "GPU 1 | Блок #101 | Nonce: 100 | Найдено шар: 0 | Принято: 0",
         );
     }
 
@@ -445,7 +312,8 @@ mod tests {
             let uri = uri.clone();
             let headers = worker_headers(&name_for("rig", index, true), "public-wallet").unwrap();
             sessions.spawn(async move {
-                let (mut progress, _) = GpuProgress::new();
+                let (history, _messages) = mpsc::unbounded_channel();
+                let (mut progress, _) = Progress::new(Some(index), history);
                 let backend = Backend::Cpu(NonZeroUsize::MIN);
                 drive_device(&uri, &headers, &backend, &mut progress, |_| {
                     Duration::from_millis(50)
