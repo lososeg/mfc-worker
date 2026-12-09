@@ -4,9 +4,19 @@ Rust-клиент для майнинг-пулов MFChain, поддержива
 
 Репозиторий содержит исходники клиента и протокола. Для подключения нужны адрес работающего пула, имя воркера и публичный адрес MFChain для учёта шар. Поддерживаются `mfcx1…`, `tmfcx1…` и 32-байтовый `AccountId` в формате `0x…`.
 
-## Готовый exe для Windows x64
+## Готовые сборки
 
-Скачай `mfc-worker-windows-x64.zip` и `mfc-worker-windows-x64.zip.sha256` из раздела **Assets** нужной версии. ZIP содержит `mfc-worker.exe` для CPU и инструкцию `windows-quick-start.txt`. Сборки с поддержкой AMD включают также `mfc-worker-amd.exe`. Для запуска Rust и Docker не нужны. [GitHub Releases](https://github.com/lososeg/mfc-worker/releases)
+Выбери ZIP и одноимённый файл `.sha256` в разделе **Assets** нужной версии. В новых релизах каждый архив содержит один воркер и инструкцию. [GitHub Releases](https://github.com/lososeg/mfc-worker/releases)
+
+| Воркер | ZIP | Бинарник |
+|---|---|---|
+| Windows x64, CPU | `mfc-worker-windows-x64.zip` | `mfc-worker.exe` |
+| Windows x64, AMD GPU | `mfc-worker-amd-windows-x64.zip` | `mfc-worker-amd.exe` |
+| Android ARM64, CPU | `mfc-worker-android-arm64.zip` | `mfc-worker` |
+
+GitHub Actions публикует три архива и их контрольные суммы после пуша тега версии. Сборки ветки `master` также выкладывают файлы на странице прогона. [Build worker release archives](https://github.com/lososeg/mfc-worker/actions/workflows/windows-x64.yml)
+
+## Windows x64, CPU
 
 Чтобы проверить архив, выполни команду в папке загрузки и сравни значение `Hash` с первыми 64 символами файла `.sha256` без учёта регистра.
 
@@ -22,7 +32,9 @@ Get-FileHash -Algorithm SHA256 .\mfc-worker-windows-x64.zip
 
 `-name` и `-wallet` обязательны. По умолчанию `-pool` указывает на `ws://127.0.0.1:8080/v1/work`, а `-threads` равен `1`. Адрес по умолчанию подходит для локального пула или SSH-туннеля. Для справки запусти `mfc-worker.exe -help`.
 
-GitHub Actions публикует релиз после пуша тега версии, например `v0.1.0`, если сборка и тесты прошли. Сборки ветки `master` также выкладывают ZIP и SHA-256 на странице прогона. [Build Windows x64](https://github.com/lososeg/mfc-worker/actions/workflows/windows-x64.yml)
+## Android ARM64
+
+Распакуй `mfc-worker-android-arm64.zip` и запусти бинарник `mfc-worker` в Termux. [Сборка и запуск на Android](docs/android-quick-start.md)
 
 ## AMD GPU на Windows x64
 
