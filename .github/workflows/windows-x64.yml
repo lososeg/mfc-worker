@@ -295,7 +295,7 @@ jobs:
               break
             fi
           done
-          xcrun -sdk macosx metal -std=metal2.4 -c src/sha256.metal -o "$RUNNER_TEMP/search.air"
+          xcrun -sdk macosx metal -std=macos-metal2.4 -c src/sha256.metal -o "$RUNNER_TEMP/search.air"
           cargo test --workspace --target "$TARGET" --features metal-gpu
           bin="target/$TARGET/release"
           "$bin/mfc-worker" -help
