@@ -5,6 +5,9 @@ use tokio::sync::watch;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "cpu_telemetry/unix.rs"]
 mod platform;
+#[cfg(target_os = "macos")]
+#[path = "cpu_telemetry/macos.rs"]
+mod platform;
 #[cfg(windows)]
 #[path = "cpu_telemetry/windows.rs"]
 mod platform;
@@ -27,7 +30,7 @@ pub(crate) struct Sensors {
 
 pub(crate) fn monitor() -> watch::Receiver<Sensors> {
     let (sender, receiver) = watch::channel(Sensors::default());
-    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "android", target_os = "macos"))]
     thread::spawn(move || {
         let mut monitor = platform::Monitor::default();
         while !sender.is_closed() {
@@ -38,7 +41,7 @@ pub(crate) fn monitor() -> watch::Receiver<Sensors> {
             thread::sleep(Duration::from_secs(2));
         }
     });
-    #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "macos")))]
     drop(sender);
     receiver
 }

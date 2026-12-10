@@ -45,6 +45,8 @@ use crate::{
 
 #[derive(Clone)]
 enum Device {
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    Metal(crate::metal_gpu::GpuDevice),
     #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
     Amd(amd::GpuDevice),
     #[cfg(all(
@@ -58,6 +60,8 @@ enum Device {
 impl Device {
     fn name(&self) -> &str {
         match self {
+            #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+            Self::Metal(device) => &device.name,
             #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
             Self::Amd(device) => &device.name,
             #[cfg(all(
@@ -71,6 +75,11 @@ impl Device {
 
     fn backend(&self, completed: Arc<AtomicU64>) -> Result<Backend> {
         match self {
+            #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+            Self::Metal(device) => Ok(Backend::Metal {
+                gpu: Arc::new(Mutex::new(crate::metal_gpu::GpuMiner::from_device(device)?)),
+                completed,
+            }),
             #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
             Self::Amd(device) => Ok(Backend::Amd {
                 gpu: Arc::new(Mutex::new(amd::GpuMiner::from_device(device)?)),
@@ -129,6 +138,12 @@ pub(crate) async fn run_nvidia(arguments: Arguments) -> Result<()> {
         .map(Device::Nvidia)
         .collect();
     run(arguments, inventory, "NVIDIA").await
+}
+
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+pub(crate) async fn run_metal(arguments: Arguments) -> Result<()> {
+    let inventory = crate::metal_gpu::inventory()?.into_iter().map(Device::Metal).collect();
+    run(arguments, inventory, "Metal").await
 }
 
 async fn run(arguments: Arguments, inventory: Vec<Device>, vendor: &str) -> Result<()> {

@@ -1,6 +1,6 @@
 # mfc-worker
 
-Rust-клиент для майнинг-пулов MFChain, поддерживающих протокол `mfc-pool`. Воркер получает задания по WebSocket, перебирает `nonce` на CPU, AMD GPU или NVIDIA GPU и отправляет найденные шары. При смене задания воркер прекращает старый поиск по завершении текущей пачки вычислений.
+Rust-клиент для майнинг-пулов MFChain, поддерживающих протокол `mfc-pool`. Воркер получает задания по WebSocket, перебирает `nonce` на CPU, AMD GPU, NVIDIA GPU или GPU с поддержкой Metal и отправляет найденные шары. При смене задания воркер прекращает старый поиск по завершении текущей пачки вычислений.
 
 Репозиторий содержит исходники клиента и протокола. Для подключения нужны адрес работающего пула, имя воркера и публичный адрес MFChain для учёта шар. Поддерживаются `mfcx1…`, `tmfcx1…` и 32-байтовый `AccountId` в формате `0x…`.
 
@@ -18,6 +18,10 @@ Rust-клиент для майнинг-пулов MFChain, поддержива
 | Linux x64, CPU | `mfc-worker-linux-x64.zip` | `mfc-worker` |
 | Linux x64, AMD GPU | `mfc-worker-amd-linux-x64.zip` | `mfc-worker-amd` |
 | Linux x64, NVIDIA GPU | `mfc-worker-nvidia-linux-x64.zip` | `mfc-worker-nvidia` |
+| macOS Apple Silicon, CPU | `mfc-worker-macos-arm64.zip` | `mfc-worker` |
+| macOS Apple Silicon, Metal GPU | `mfc-worker-metal-macos-arm64.zip` | `mfc-worker-metal` |
+| macOS Intel, CPU | `mfc-worker-macos-x64.zip` | `mfc-worker` |
+| macOS Intel, Metal GPU | `mfc-worker-metal-macos-x64.zip` | `mfc-worker-metal` |
 | Android ARM64, CPU | `mfc-worker-android-arm64.zip` | `mfc-worker` |
 
 GitHub Actions публикует архивы и их контрольные суммы после пуша тега версии. Сборки ветки `master` также выкладывают файлы на странице прогона. [Build worker release archives](https://github.com/lososeg/mfc-worker/actions/workflows/windows-x64.yml)
@@ -43,6 +47,18 @@ Get-FileHash -Algorithm SHA256 .\mfc-worker-windows-x64.zip
 ## Linux x64
 
 Выбери архив для своего оборудования. Для AMD нужен OpenCL-драйвер с поддержкой OpenCL 1.2, для NVIDIA — драйвер с поддержкой CUDA 12.4. [Инструкция для Linux](docs/linux-quick-start.md)
+
+## macOS
+
+Для Apple Silicon выбирай ARM64, для Intel — x64. В каждом ZIP один бинарник и [инструкция](docs/macos-quick-start.md). CPU и Metal можно запускать отдельно с разными именами. Для GPU нужен доступный в macOS Metal-драйвер. Команда `-list-devices` выводит устройства, `-self-test` сверяет GPU №0 с CPU без подключения к пулу. Поддерживаются `-device 0,1` и `-device all`.
+
+Локальная сборка на Mac с Rust и Xcode Command Line Tools:
+
+```sh
+cargo build --release --bin mfc-worker
+cargo build --release --features metal-gpu --bin mfc-worker-metal
+./target/release/mfc-worker-metal -self-test
+```
 
 ## Android ARM64
 

@@ -1,11 +1,12 @@
 [package]
 name = "mfc-worker"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 publish = false
 default-run = "mfc-worker"
 
 [features]
+metal-gpu = ["dep:metal", "dep:objc"]
 amd-opencl = ["dep:opencl3", "dep:libloading"]
 nvidia-cuda = ["dep:cudarc"]
 
@@ -18,6 +19,16 @@ required-features = ["amd-opencl"]
 name = "mfc-worker-nvidia"
 path = "src/bin/mfc-worker-nvidia.rs"
 required-features = ["nvidia-cuda"]
+
+[[bin]]
+name = "mfc-worker-metal"
+path = "src/bin/mfc-worker-metal.rs"
+required-features = ["metal-gpu"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+metal = { version = "0.33", optional = true }
+objc = { version = "0.2", optional = true }
 
 [workspace]
 members = ["protocol"]

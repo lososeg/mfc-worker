@@ -30,8 +30,10 @@ mod cpu_telemetry;
 mod amd;
 #[cfg(all(windows, feature = "amd-opencl"))]
 mod amd_telemetry;
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+mod metal_gpu;
 mod mining;
-#[cfg(any(all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+#[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
 mod multi_gpu;
 #[cfg(all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux")))]
 mod nvidia;
@@ -55,6 +57,23 @@ pub async fn run_cpu() -> Result<()> {
     };
     let backend = Backend::Cpu(arguments.threads);
     run(arguments, backend).await
+}
+
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+pub async fn run_metal() -> Result<()> {
+    let command: Vec<_> = env::args().skip(1).collect();
+    if let [flag] = command.as_slice() {
+        match flag.as_str() {
+            "-list-devices" | "--list-devices" => return metal_gpu::list_devices(),
+            "-self-test" | "--self-test" => return metal_gpu::self_test(),
+            _ => {}
+        }
+    }
+    let Some(arguments) = args::Arguments::parse_gpu(command).context("Run mfc-worker-metal -help for usage")? else {
+        print!("{}", args::METAL_HELP);
+        return Ok(());
+    };
+    multi_gpu::run_metal(arguments).await
 }
 
 #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
@@ -516,6 +535,18 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    #[tokio::test]
+    #[ignore = "requires a local Metal GPU"]
+    async fn metal_shares_and_next_range_reach_the_pool() {
+        let gpu = metal_gpu::GpuMiner::new(0).unwrap();
+        let backend = Backend::Metal {
+            gpu: std::sync::Arc::new(std::sync::Mutex::new(gpu)),
+            completed: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        gpu_shares_and_next_range_reach_the_pool(backend).await;
+    }
+
     #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
     #[tokio::test]
     #[ignore = "requires a local AMD GPU with OpenCL"]
@@ -541,7 +572,7 @@ mod tests {
         gpu_shares_and_next_range_reach_the_pool(backend).await;
     }
 
-    #[cfg(any(all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+    #[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
     async fn gpu_shares_and_next_range_reach_the_pool(backend: Backend) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let uri = format!("ws://{}/v1/work", listener.local_addr().unwrap()).parse().unwrap();

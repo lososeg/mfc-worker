@@ -15,6 +15,23 @@ Usage: mfc-worker -name NAME -wallet ADDRESS [-pool URL] [-threads COUNT]
 Double-dash option names are also accepted.
 ";
 
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+pub const METAL_HELP: &str = "\
+Usage: mfc-worker-metal -name NAME -wallet ADDRESS [-pool URL] [-device INDEX[,INDEX...]|all]
+       mfc-worker-metal -list-devices
+       mfc-worker-metal -self-test
+
+  -pool URL       Use wss:// for public pools (default: ws://127.0.0.1:8080/v1/work)
+  -name NAME      Worker name displayed by the pool
+  -wallet ADDRESS Public MFChain payout address or hex AccountId
+  -device LIST    Metal GPU indices, such as 0,1, or all (default: 0)
+  -list-devices   List Metal GPUs
+  -self-test      Verify GPU #0 against CPU SHA-256 without connecting to a pool
+  -help, -h       Show this help
+
+Double-dash option names are also accepted.
+";
+
 #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
 pub const AMD_HELP: &str = "\
 Usage: mfc-worker-amd -name NAME -wallet ADDRESS [-pool URL] [-device INDEX[,INDEX...]|all]
@@ -54,17 +71,17 @@ pub struct Arguments {
     pub name: String,
     pub wallet: String,
     pub threads: NonZeroUsize,
-    #[cfg(any(all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+    #[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
     pub devices: DeviceSelection,
 }
 
-#[cfg(any(all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+#[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
 pub(crate) enum DeviceSelection {
     All,
     Indices(Vec<usize>),
 }
 
-#[cfg(any(all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+#[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
 impl DeviceSelection {
     fn parse(value: &str) -> Result<Self> {
         if value.eq_ignore_ascii_case("all") {
@@ -98,7 +115,7 @@ impl Arguments {
         Self::parse_for(args, false)
     }
 
-    #[cfg(any(all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+    #[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
     pub fn parse_gpu(args: impl IntoIterator<Item = String>) -> Result<Option<Self>> {
         Self::parse_for(args, true)
     }
@@ -112,7 +129,7 @@ impl Arguments {
                 "-name" | "--name" => &mut name,
                 "-wallet" | "--wallet" => &mut wallet,
                 "-threads" | "--threads" if !gpu => &mut parallelism,
-                #[cfg(any(all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+                #[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
                 "-device" | "--device" if gpu => &mut parallelism,
                 "-h" | "-help" | "--help" => return Ok(None),
                 _ => bail!("unknown argument: {flag}"),
@@ -138,7 +155,7 @@ impl Arguments {
             name: name.context("-name is required")?,
             wallet: wallet.context("-wallet is required")?,
             threads,
-            #[cfg(any(all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+            #[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
             devices: DeviceSelection::parse(if gpu { parallelism.as_deref().unwrap_or("0") } else { "0" })?,
         }))
     }
@@ -175,7 +192,7 @@ mod tests {
         assert!(Arguments::parse(["-name", "rig", "-wallet", "account", "-threads", "0"].map(String::from)).is_err());
     }
 
-    #[cfg(any(all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+    #[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
     #[test]
     fn selects_gpu_devices_and_rejects_invalid_ranges() {
         assert_eq!(DeviceSelection::parse("all").unwrap().resolve(2).unwrap(), [0, 1]);

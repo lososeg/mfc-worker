@@ -18,6 +18,11 @@ const BATCH_SIZE: usize = 4096;
 
 pub(crate) enum Backend {
     Cpu(NonZeroUsize),
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    Metal {
+        gpu: Arc<std::sync::Mutex<crate::metal_gpu::GpuMiner>>,
+        completed: Arc<std::sync::atomic::AtomicU64>,
+    },
     #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
     Amd {
         gpu: Arc<std::sync::Mutex<crate::amd::GpuMiner>>,
@@ -80,6 +85,16 @@ impl MiningJob {
                         Ok(search(&pre_hash, &share_target, start..=end, stride, &stopped, &send))
                     }));
                 }
+            }
+            #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+            Backend::Metal { gpu, completed } => {
+                let gpu = gpu.clone();
+                let stopped = stopped.clone();
+                let completed = completed.clone();
+                lanes.push(tokio::task::spawn_blocking(move || {
+                    let mut gpu = gpu.lock().map_err(|_| anyhow::anyhow!("Metal GPU miner lock is poisoned"))?;
+                    gpu.search(&pre_hash, &share_target, range, &stopped, &completed, &send)
+                }));
             }
             #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
             Backend::Amd { gpu, completed } => {
