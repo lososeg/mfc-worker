@@ -14,7 +14,7 @@ chmod 700 "$HOME/mfc-worker"
 Подставь адрес тестового пула и свой публичный адрес MFChain. Первый прогон проведи на одном потоке.
 
 ```sh
-"$HOME/mfc-worker" -pool 'ws://TEST_POOL_HOST/v1/work' -name android-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS' -threads 1
+"$HOME/mfc-worker" -pool 'wss://TEST_POOL_HOST/v1/work' -name android-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS' -threads 1
 ```
 
 После подключения воркер покажет номер блока и размер задания. В завершённой строке задания появятся число обработанных nonce и хешрейт. Сверь принятые шары и замеры `job_stats` по имени `android-1` на тестовом пуле. Выключи сеть на телефоне, дождись сообщения о переподключении, затем включи её и проверь получение нового задания. Для остановки нажми Ctrl+C. В журнале прогона укажи модель, версию Android, число потоков, длительность, хешрейт после прогрева и наблюдения по нагреву.
@@ -29,6 +29,9 @@ chmod 700 "$HOME/mfc-worker"
 rustup target add aarch64-linux-android
 $ndk = "$env:LOCALAPPDATA\Android\Sdk\ndk\27.3.13750724"
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$ndk\toolchains\llvm\prebuilt\windows-x86_64\bin\clang.exe"
+$env:CC_aarch64_linux_android = $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
+$env:CFLAGS_aarch64_linux_android = '--target=aarch64-linux-android21'
+$env:AR_aarch64_linux_android = "$ndk\toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-ar.exe"
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = '-C link-arg=--target=aarch64-linux-android21'
 cargo rustc --release --target aarch64-linux-android --bin mfc-worker -- -C 'link-arg=-Wl,-z,max-page-size=16384' -C 'link-arg=-Wl,-z,common-page-size=16384'
 ```

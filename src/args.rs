@@ -6,7 +6,7 @@ use mfc_pool_protocol::WORK_PATH;
 pub const HELP: &str = "\
 Usage: mfc-worker -name NAME -wallet ADDRESS [-pool URL] [-threads COUNT]
 
-  -pool URL       Pool WebSocket URL (default: ws://127.0.0.1:8080/v1/work)
+  -pool URL       Use wss:// for public pools (default: ws://127.0.0.1:8080/v1/work)
   -name NAME      Worker name displayed by the pool
   -wallet ADDRESS Public MFChain payout address or hex AccountId
   -threads COUNT  Number of CPU mining threads (default: 1)
@@ -21,7 +21,7 @@ Usage: mfc-worker-amd -name NAME -wallet ADDRESS [-pool URL] [-device INDEX[,IND
        mfc-worker-amd -list-devices
        mfc-worker-amd -self-test
 
-  -pool URL       Pool WebSocket URL (default: ws://127.0.0.1:8080/v1/work)
+  -pool URL       Use wss:// for public pools (default: ws://127.0.0.1:8080/v1/work)
   -name NAME      Worker name displayed by the pool
   -wallet ADDRESS Public MFChain payout address or hex AccountId
   -device LIST    AMD GPU indices, such as 0,1, or all (default: 0)
@@ -38,7 +38,7 @@ Usage: mfc-worker-nvidia -name NAME -wallet ADDRESS [-pool URL] [-device INDEX[,
        mfc-worker-nvidia -list-devices
        mfc-worker-nvidia -self-test
 
-  -pool URL       Pool WebSocket URL (default: ws://127.0.0.1:8080/v1/work)
+  -pool URL       Use wss:// for public pools (default: ws://127.0.0.1:8080/v1/work)
   -name NAME      Worker name displayed by the pool
   -wallet ADDRESS Public MFChain payout address or hex AccountId
   -device LIST    NVIDIA CUDA GPU indices, such as 0,1, or all (default: 0)

@@ -15,7 +15,7 @@ use tokio::{
     time::{error::Elapsed, interval, interval_at, sleep_until, timeout, Instant, MissedTickBehavior},
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{
         Error as WebSocketError, Message,
         client::IntoClientRequest,
@@ -217,13 +217,24 @@ fn retry_delay(queued_retries: u8) -> Duration {
 }
 
 async fn connect_pool(uri: &Uri, headers: &HeaderMap) -> Result<PoolSocket> {
+    connect_pool_with_tls(uri, headers, None).await
+}
+
+async fn connect_pool_with_tls(
+    uri: &Uri,
+    headers: &HeaderMap,
+    connector: Option<Connector>,
+) -> Result<PoolSocket> {
     let mut request = uri.into_client_request().context("invalid -pool WebSocket URL")?;
     request.headers_mut().extend(headers.clone());
     request.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(WORK_SUBPROTOCOL));
-    let (socket, response) = timeout(SOCKET_TIMEOUT, connect_async(request))
-        .await
-        .context("pool connection timed out")?
-        .context("could not connect to the pool")?;
+    let (socket, response) = timeout(
+        SOCKET_TIMEOUT,
+        connect_async_tls_with_config(request, None, false, connector),
+    )
+    .await
+    .context("pool connection timed out")?
+    .context("could not connect to the pool")?;
     ensure!(
         response.headers().get(SEC_WEBSOCKET_PROTOCOL).is_some_and(|value| value == WORK_SUBPROTOCOL),
         "pool did not negotiate {WORK_SUBPROTOCOL}",
@@ -354,6 +365,98 @@ mod tests {
 
     use super::*;
 
+    fn loopback_tls() -> (tokio_rustls::TlsAcceptor, Connector) {
+        use rustls::{ClientConfig, RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer};
+        use std::sync::Arc;
+
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec![String::from("localhost")]).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let server = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+            )
+            .unwrap();
+        let client = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        (tokio_rustls::TlsAcceptor::from(Arc::new(server)), Connector::Rustls(Arc::new(client)))
+    }
+
+    #[tokio::test]
+    async fn exchanges_a_job_and_an_accepted_share_over_wss() {
+        let (tls, trusted) = loopback_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let uri = pool_uri(&format!("wss://localhost:{port}/v1/work")).unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let stream = tls.accept(tcp).await.unwrap();
+            let mut socket = accept_worker_with(stream, |request| {
+                assert_eq!(request.uri().path(), mfc_pool_protocol::WORK_PATH);
+                assert_eq!(request.headers()[WORKER_HEADER], "tls-worker");
+                assert_eq!(request.headers()[PAYOUT_ADDRESS_HEADER], "public-wallet");
+            }).await;
+            let target = format!("0x{}", "ff".repeat(32));
+            socket.send(job_frame(7, "42", "42", &target)).await.unwrap();
+            assert!(matches!(receive_worker(&mut socket).await,
+                WorkerMessage::SubmitShare { job_id: 7, nonce } if nonce == "42"));
+            let accepted = ServerMessage::ShareResult {
+                job_id: 7,
+                nonce: "42".into(),
+                outcome: mfc_pool_protocol::ShareOutcome::Accepted { meets_network_target: false },
+            };
+            socket.send(Message::Text(serde_json::to_string(&accepted).unwrap().into())).await.unwrap();
+            socket.send(Message::Close(None)).await.unwrap();
+        });
+
+        let headers = worker_headers("tls-worker", "public-wallet").unwrap();
+        let socket = connect_pool_with_tls(&uri, &headers, Some(trusted)).await.unwrap();
+        let (history, _messages) = tokio::sync::mpsc::unbounded_channel();
+        let (mut progress, stats) = Progress::new(None, history);
+        let backend = Backend::Cpu(std::num::NonZeroUsize::MIN);
+        timeout(SOCKET_TIMEOUT, run_session(socket, &backend, &mut progress))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stats.borrow().accepted, 1);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_untrusted_and_mismatched_wss_certificates() {
+        let (tls, trusted) = loopback_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                assert!(tls.accept(tcp).await.is_err());
+            }
+        });
+
+        let headers = HeaderMap::new();
+        let localhost = pool_uri(&format!("wss://localhost:{port}/v1/work")).unwrap();
+        let wrong_host = pool_uri(&format!("wss://127.0.0.1:{port}/v1/work")).unwrap();
+        let untrusted = connect_pool(&localhost, &headers).await.unwrap_err();
+        let wrong_name = connect_pool_with_tls(&wrong_host, &headers, Some(trusted))
+            .await
+            .unwrap_err();
+        for error in [untrusted, wrong_name] {
+            let Some(WebSocketError::Io(error)) = error.downcast_ref::<WebSocketError>() else {
+                panic!("expected a TLS connection error: {error:#}");
+            };
+            let certificate_error = error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<rustls::Error>());
+            assert!(matches!(certificate_error, Some(rustls::Error::InvalidCertificate(_))));
+        }
+        server.await.unwrap();
+    }
+
     #[test]
     fn retries_at_ten_second_intervals_five_times_then_once_a_minute() {
         let intervals: Vec<u64> = (0..8).map(|count| retry_delay(count).as_secs()).collect();
@@ -473,11 +576,11 @@ mod tests {
         accept_worker_with(tcp, |_| {}).await
     }
 
-    pub(super) async fn accept_worker_with(
-        tcp: TcpStream,
+    pub(super) async fn accept_worker_with<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        stream: S,
         inspect: impl FnOnce(&Request) + Unpin,
-    ) -> WebSocketStream<TcpStream> {
-        accept_hdr_async(tcp, |request: &Request, mut response: Response| {
+    ) -> WebSocketStream<S> {
+        accept_hdr_async(stream, |request: &Request, mut response: Response| {
             assert_eq!(request.headers()[SEC_WEBSOCKET_PROTOCOL], WORK_SUBPROTOCOL);
             inspect(request);
             response.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(WORK_SUBPROTOCOL));
@@ -485,7 +588,9 @@ mod tests {
         }).await.unwrap()
     }
 
-    pub(super) async fn receive_worker(socket: &mut WebSocketStream<TcpStream>) -> WorkerMessage {
+    pub(super) async fn receive_worker<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        socket: &mut WebSocketStream<S>,
+    ) -> WorkerMessage {
         let message = socket.next().await.unwrap().unwrap();
         serde_json::from_str(message.to_text().unwrap()).unwrap()
     }

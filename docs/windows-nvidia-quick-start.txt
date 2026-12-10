@@ -9,9 +9,10 @@ List CUDA GPUs and run a local check of GPU #0 against CPU SHA-256.
    .\mfc-worker-nvidia.exe -list-devices
    .\mfc-worker-nvidia.exe -self-test
 
-Replace YOUR_PUBLIC_MFCHAIN_ADDRESS with your public payout address and run
+Replace POOL_DOMAIN with the pool DNS name and YOUR_PUBLIC_MFCHAIN_ADDRESS
+with your public payout address. Run this command.
 
-   .\mfc-worker-nvidia.exe -pool 'ws://5.222.20.126/v1/work' -name nvidia-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS' -device 0
+   .\mfc-worker-nvidia.exe -pool 'wss://POOL_DOMAIN/v1/work' -name nvidia-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS' -device 0
 
 GPU 0 is the default. Use -device 0,1 or -device all to run multiple GPUs.
 Each GPU connects separately with the same wallet. With multiple GPUs, the

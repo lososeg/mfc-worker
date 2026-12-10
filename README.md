@@ -4,6 +4,8 @@ Rust-клиент для майнинг-пулов MFChain, поддержива
 
 Репозиторий содержит исходники клиента и протокола. Для подключения нужны адрес работающего пула, имя воркера и публичный адрес MFChain для учёта шар. Поддерживаются `mfcx1…`, `tmfcx1…` и 32-байтовый `AccountId` в формате `0x…`.
 
+Для подключения через интернет используй `wss://POOL_DOMAIN/v1/work`, где `POOL_DOMAIN` — DNS-имя из инструкции пула. Воркер проверяет цепочку TLS-сертификата и имя хоста. Для локального пула, SSH-туннеля и общей приватной сети Docker доступны адреса `ws://`.
+
 ## Готовые сборки
 
 Выбери ZIP и одноимённый файл `.sha256` в разделе **Assets** нужной версии. В новых релизах каждый архив содержит один воркер и инструкцию. [GitHub Releases](https://github.com/lososeg/mfc-worker/releases)
@@ -31,7 +33,7 @@ Get-FileHash -Algorithm SHA256 .\mfc-worker-windows-x64.zip
 Распакуй ZIP, открой PowerShell в распакованной папке и запусти воркер с адресом своего пула и публичным адресом кошелька.
 
 ```powershell
-.\mfc-worker.exe -pool 'ws://127.0.0.1:8080/v1/work' -name worker-1 -wallet '<публичный адрес MFChain>' -threads 2
+.\mfc-worker.exe -pool 'wss://POOL_DOMAIN/v1/work' -name worker-1 -wallet '<публичный адрес MFChain>' -threads 2
 ```
 
 `-name` и `-wallet` обязательны. По умолчанию `-pool` указывает на `ws://127.0.0.1:8080/v1/work`, а `-threads` равен `1`. Адрес по умолчанию подходит для локального пула или SSH-туннеля. Для справки запусти `mfc-worker.exe -help`.
@@ -53,7 +55,7 @@ Get-FileHash -Algorithm SHA256 .\mfc-worker-windows-x64.zip
 ```powershell
 .\mfc-worker-amd.exe -list-devices
 .\mfc-worker-amd.exe -self-test
-.\mfc-worker-amd.exe -pool 'ws://5.222.20.126/v1/work' -name amd-1 -wallet '<публичный адрес MFChain>' -device all
+.\mfc-worker-amd.exe -pool 'wss://POOL_DOMAIN/v1/work' -name amd-1 -wallet '<публичный адрес MFChain>' -device all
 ```
 
 `-self-test` сравнивает результаты первой карты с SHA-256 на CPU локально. Без `-device` запускается карта `0`. Для нескольких карт укажи их индексы через запятую, например `-device 0,1`, или используй `-device all`. Каждая карта подключается к тому же пулу со своим заданием и тем же кошельком. При выборе нескольких карт пул видит их как `amd-1-gpu0`, `amd-1-gpu1` и так далее.
@@ -74,7 +76,7 @@ Get-FileHash -Algorithm SHA256 .\mfc-worker-windows-x64.zip
 cargo build --release --features nvidia-cuda --bin mfc-worker-nvidia
 .\target\release\mfc-worker-nvidia.exe -list-devices
 .\target\release\mfc-worker-nvidia.exe -self-test
-.\target\release\mfc-worker-nvidia.exe -pool 'ws://127.0.0.1:8080/v1/work' -name worker-nvidia-1 -wallet '<публичный адрес MFChain>' -device 0
+.\target\release\mfc-worker-nvidia.exe -pool 'wss://POOL_DOMAIN/v1/work' -name worker-nvidia-1 -wallet '<публичный адрес MFChain>' -device 0
 ```
 
 На Linux путь к файлу — `./target/release/mfc-worker-nvidia`. По умолчанию используется карта `0`. Передай `-device 0,1` или `-device all`, чтобы запустить несколько карт. Пул получает отдельное соединение от каждой карты. Панель показывает хешрейт, состояние и число принятых и отклонённых шар по каждой карте.
@@ -86,7 +88,7 @@ cargo build --release --features nvidia-cuda --bin mfc-worker-nvidia
 В PowerShell из каталога `mfc-worker` задай параметры подключения и запусти контейнер:
 
 ```powershell
-docker compose run --rm --build worker -pool 'ws://<адрес-пула>:8080/v1/work' -name worker-1 -wallet '<публичный адрес MFChain>'
+docker compose run --rm --build worker -pool 'wss://POOL_DOMAIN/v1/work' -name worker-1 -wallet '<публичный адрес MFChain>'
 ```
 
 Rust на хосте для Docker-сборки не нужен. Адрес пула должен быть доступен из контейнера. Воркеры устанавливают исходящее WebSocket-соединение, поэтому открывать входящие порты для контейнера не нужно.
@@ -112,7 +114,7 @@ docker run --rm --network mfc-pool_default mfc-worker:local -pool 'ws://pool:808
 cargo run --bin mfc-worker -- -pool 'ws://127.0.0.1:8080/v1/work' -name worker-1 -wallet '<публичный адрес MFChain>'
 ```
 
-Адрес в примере предназначен для локального пула. Текущий клиент использует `ws://` для локальной проверки и доверенных частных сетей.
+Адрес в примере предназначен для локальной проверки. Для публичного пула укажи его WSS-адрес.
 
 ## Протокол
 

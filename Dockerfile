@@ -2,6 +2,7 @@ FROM rust:1.93-bookworm AS build
 
 WORKDIR /src/mfc-worker
 COPY Cargo.* ./
+COPY build.rs ./
 COPY protocol/Cargo.toml ./protocol/Cargo.toml
 COPY protocol/src/ ./protocol/src/
 COPY src/ ./src/

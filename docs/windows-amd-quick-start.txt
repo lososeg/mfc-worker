@@ -7,9 +7,10 @@ cards and verify that GPU #0 produces the same results as the CPU.
    .\mfc-worker-amd.exe -list-devices
    .\mfc-worker-amd.exe -self-test
 
-Replace YOUR_PUBLIC_MFCHAIN_ADDRESS with your public payout address and run
+Replace POOL_DOMAIN with the pool DNS name and YOUR_PUBLIC_MFCHAIN_ADDRESS
+with your public payout address. Run this command.
 
-   .\mfc-worker-amd.exe -pool 'ws://5.222.20.126/v1/work' -name amd-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS' -device 0
+   .\mfc-worker-amd.exe -pool 'wss://POOL_DOMAIN/v1/work' -name amd-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS' -device 0
 
 GPU 0 is the default. To run multiple AMD GPUs in one process, use their
 indices from -list-devices (for example, -device 0,1), or select -device all.
