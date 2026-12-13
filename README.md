@@ -86,6 +86,22 @@ To build from source on Windows, run `cargo build --release --features amd-openc
 
 From the repository root, run `python tools/check_amd_opencl.py` on Windows or `python3 tools/check_amd_opencl.py` on Linux to compare the OpenCL kernel against CPU SHA-256 for 60 seconds. The test requires Python 3 and an AMD OpenCL driver. Use `--gpu-index 1` to select the second AMD GPU. It runs locally and reports missed valid shares and false matches for fixed thresholds and constructed boundary cases. The boundary results include both compiler modes. An exit code of `1` flags a discrepancy.
 
+## Verify worker share submissions
+
+`tools/check_worker_pow.py` runs a worker executable against a loopback test server. It compares every submitted nonce with Python SHA-256 and checks the worker's count of processed nonces. The jobs include fixed thresholds, threshold boundaries in all eight digest words, and ranges that cross the 32-bit boundary or end at the largest 64-bit nonce. The test needs Python 3.10 or later and compatible hardware for the chosen executable.
+
+```text
+python tools/check_worker_pow.py PATH_TO_CPU_WORKER
+python tools/check_worker_pow.py PATH_TO_AMD_WORKER --backend amd
+python tools/check_worker_pow.py PATH_TO_NVIDIA_WORKER --backend nvidia
+python3 tools/check_worker_pow.py PATH_TO_METAL_WORKER --backend metal
+python tools/check_worker_pow.py PATH_TO_ANDROID_WORKER --adb DEVICE_SERIAL
+```
+
+Use an executable for the host OS and architecture, or an executable matching the Android device's ABI with `--adb`. The ADB mode uses `adb reverse` to reach the loopback server. Use `--device 1` to select GPU 1.
+
+`python -B tools/check_amd_opencl.py --worker-fixtures` runs the same cases directly on the optimized AMD kernel in the checkout. It requires no worker executable.
+
 <a name="nvidia-gpu-&#1085;&#1072;-windows-x64-&#1080;-linux-x64"></a>
 
 ## NVIDIA GPU on Windows x64 and Linux x64

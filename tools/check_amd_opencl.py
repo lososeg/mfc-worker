@@ -161,12 +161,37 @@ def print_counts(label, rows):
         print(f"  {name}: valid={counts.valid:,}, missed={counts.missed:,}, false={counts.false:,}")
 
 
+def check_worker_fixtures(gpu, kernel):
+    from check_worker_pow import digest, fixtures
+
+    counts = Counts()
+    jobs = hashes = 0
+    for label, pre_hash, first, count, target in fixtures():
+        gpu.set_work(pre_hash, target)
+        for base in range(0, count, BATCH_SIZE):
+            size = min(BATCH_SIZE, count - base)
+            start = first + base
+            expected = {offset for offset in range(size) if digest(pre_hash, start + offset) <= target}
+            actual = gpu.search(kernel, start, size)
+            if expected != actual:
+                print(f"FAIL {label}: missed={len(expected - actual)}, false={len(actual - expected)}")
+            counts.add(expected, actual)
+            hashes += size
+        jobs += 1
+    print(f"{jobs} jobs, {hashes:,} nonces, {counts.valid:,} expected shares; "
+          f"missed={counts.missed}, false={counts.false}")
+    return int(bool(counts.missed or counts.false))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpu-index", type=int, default=0, help="zero-based AMD OpenCL GPU index")
+    parser.add_argument("--worker-fixtures", action="store_true", help="run the worker test suite directly on the optimized kernel")
     args = parser.parse_args()
     gpu = OpenCL(args.gpu_index)
     optimized = gpu.compile(b"-cl-std=CL1.2")
+    if args.worker_fixtures:
+        return check_worker_fixtures(gpu, optimized)
     unoptimized = gpu.compile(b"-cl-std=CL1.2 -cl-opt-disable")
     ordinary = {name: Counts() for name in THRESHOLDS}
     boundary = {name: Counts() for name in BOUNDARIES}
