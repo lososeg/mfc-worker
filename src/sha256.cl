@@ -18,6 +18,40 @@ inline uint reverse_bytes(uint value) {
            ((value & 0xff00u) << 8) | (value << 24);
 }
 
+inline uint word_meets_target(uint hash, uint target, uint lower_words_meet_target) {
+    return (hash < target) | ((hash == target) & lower_words_meet_target);
+}
+
+inline uint meets_target(uint a, uint b, uint c, uint d, uint e, uint f, uint g, uint h,
+                         __constant const uint *target) {
+    // A more significant word overrides the result for all lower words unless
+    // it matches. Keep this branch-free before the final decision to emit a nonce.
+    uint meets = h <= target[7];
+    meets = word_meets_target(g, target[6], meets);
+    meets = word_meets_target(f, target[5], meets);
+    meets = word_meets_target(e, target[4], meets);
+    meets = word_meets_target(d, target[3], meets);
+    meets = word_meets_target(c, target[2], meets);
+    meets = word_meets_target(b, target[1], meets);
+    return word_meets_target(a, target[0], meets);
+}
+
+inline uint schedule_word(uint x, uint y, uint oldest, uint previous) {
+    const uint s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3);
+    const uint s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >> 10);
+    return oldest + s0 + previous + s1;
+}
+
+inline uint round_first(uint e, uint f, uint g, uint h, uint k, uint word) {
+    const uint sum = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+    return h + sum + ((e & f) ^ (~e & g)) + k + word;
+}
+
+inline uint round_second(uint a, uint b, uint c) {
+    const uint sum = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+    return sum + ((a & b) ^ (a & c) ^ (b & c));
+}
+
 __kernel void search_nonces(__constant const uint *job, ulong first_nonce,
                             volatile __global uint *found, __global uint *offsets) {
     const uint offset = (uint)get_global_id(0);
@@ -34,28 +68,33 @@ __kernel void search_nonces(__constant const uint *job, ulong first_nonce,
 
     uint a = 0x6a09e667, b = 0xbb67ae85, c = 0x3c6ef372, d = 0xa54ff53a;
     uint e = 0x510e527f, f = 0x9b05688c, g = 0x1f83d9ab, h = 0x5be0cd19;
-    for (uint i = 0; i < 64; ++i) {
+    for (uint i = 0; i < 62; ++i) {
         const uint index = i & 15u;
         if (i >= 16) {
-            const uint x = words[(i + 1) & 15u];
-            const uint y = words[(i + 14) & 15u];
-            const uint s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3);
-            const uint s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >> 10);
-            words[index] += s0 + words[(i + 9) & 15u] + s1;
+            words[index] = schedule_word(words[(i + 1) & 15u], words[(i + 14) & 15u],
+                                         words[index], words[(i + 9) & 15u]);
         }
-        const uint e_sum = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-        const uint a_sum = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-        const uint first = h + e_sum + ((e & f) ^ (~e & g)) + K[i] + words[index];
-        const uint second = a_sum + ((a & b) ^ (a & c) ^ (b & c));
+        const uint first = round_first(e, f, g, h, K[i], words[index]);
+        const uint second = round_second(a, b, c);
         h = g; g = f; f = e; e = d + first;
         d = c; c = b; b = a; a = first + second;
     }
 
-    const uint digest[8] = { a + 0x6a09e667u, b + 0xbb67ae85u, c + 0x3c6ef372u, d + 0xa54ff53au,
-                             e + 0x510e527fu, f + 0x9b05688cu, g + 0x1f83d9abu, h + 0x5be0cd19u };
-    for (uint i = 0; i < 8; ++i) {
-        if (digest[i] > job[8 + i]) return;
-        if (digest[i] < job[8 + i]) break;
+    // Compute the final two rounds explicitly. The second and third digest
+    // words come from the preceding values of a, which driver 3444.0 lost
+    // when the optimized loop advanced all 64 rounds.
+    const uint word62 = schedule_word(words[15], words[12], words[14], words[7]);
+    const uint word63 = schedule_word(words[0], words[13], words[15], words[8]);
+    const uint first62 = round_first(e, f, g, h, K[62], word62);
+    const uint a63 = first62 + round_second(a, b, c);
+    const uint e63 = d + first62;
+    const uint first63 = round_first(e63, e, f, g, K[63], word63);
+    const uint a64 = first63 + round_second(a63, a, b);
+    const uint e64 = c + first63;
+
+    if (meets_target(a64 + 0x6a09e667u, a63 + 0xbb67ae85u, a + 0x3c6ef372u, b + 0xa54ff53au,
+                     e64 + 0x510e527fu, e63 + 0x9b05688cu, e + 0x1f83d9abu, f + 0x5be0cd19u,
+                     job + 8)) {
+        offsets[atomic_inc(found)] = offset;
     }
-    offsets[atomic_inc(found)] = offset;
 }

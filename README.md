@@ -84,6 +84,8 @@ The panel at the bottom shows total hashrate, status, and readings for each GPU.
 
 To build from source on Windows, run `cargo build --release --features amd-opencl --bin mfc-worker-amd`. The worker loads OpenCL from the driver at runtime, so the build requires no OpenCL SDK.
 
+From the repository root, run `python tools/check_amd_opencl.py` on Windows or `python3 tools/check_amd_opencl.py` on Linux to compare the OpenCL kernel against CPU SHA-256 for 60 seconds. The test requires Python 3 and an AMD OpenCL driver. Use `--gpu-index 1` to select the second AMD GPU. It runs locally and reports missed valid shares and false matches for fixed thresholds and constructed boundary cases. The boundary results include both compiler modes. An exit code of `1` flags a discrepancy.
+
 <a name="nvidia-gpu-&#1085;&#1072;-windows-x64-&#1080;-linux-x64"></a>
 
 ## NVIDIA GPU on Windows x64 and Linux x64
