@@ -1,16 +1,16 @@
 # mfc-worker
 
-Rust-клиент для майнинг-пулов MFChain, поддерживающих протокол `mfc-pool`. Воркер получает задания по WebSocket, перебирает `nonce` на CPU, AMD GPU, NVIDIA GPU или GPU с поддержкой Metal и отправляет найденные шары. При смене задания воркер прекращает старый поиск по завершении текущей пачки вычислений.
+A Rust client for MFChain mining pools that support the `mfc-pool` protocol. The worker receives jobs over WebSocket, searches nonce ranges on the CPU or on an AMD, NVIDIA, or Metal-compatible GPU, and submits the shares it finds. When a new job arrives, the worker finishes its current batch before switching.
 
-Репозиторий содержит исходники клиента и протокола. Для подключения нужны адрес работающего пула, имя воркера и публичный адрес MFChain для учёта шар. Поддерживаются `mfcx1…`, `tmfcx1…` и 32-байтовый `AccountId` в формате `0x…`.
+The repository contains the worker and the shared protocol. To connect, provide a pool URL, a worker name, and a public MFChain address for share accounting. The worker accepts `mfcx1…`, `tmfcx1…`, and 32-byte `AccountId` values in `0x…` format.
 
-Для подключения через интернет используй `wss://POOL_DOMAIN/v1/work`, где `POOL_DOMAIN` — DNS-имя из инструкции пула. Воркер проверяет цепочку TLS-сертификата и имя хоста. Для локального пула, SSH-туннеля и общей приватной сети Docker доступны адреса `ws://`.
+For public pools, use `wss://POOL_DOMAIN/v1/work`, replacing `POOL_DOMAIN` with the hostname from your pool’s instructions. The worker verifies the TLS certificate chain and hostname. Local pools, SSH tunnels, and private Docker networks can use `ws://`.
 
-## Готовые сборки
+## Downloads
 
-Выбери ZIP и одноимённый файл `.sha256` в разделе **Assets** нужной версии. В новых релизах каждый архив содержит один воркер и инструкцию. [GitHub Releases](https://github.com/lososeg/mfc-worker/releases)
+Download the ZIP and the matching `.sha256` file from the **Assets** section of the release. Each archive in newer releases contains one worker and its quick-start guide. [GitHub Releases](https://github.com/lososeg/mfc-worker/releases)
 
-| Воркер | ZIP | Бинарник |
+| Worker | ZIP | Executable |
 |---|---|---|
 | Windows x64, CPU | `mfc-worker-windows-x64.zip` | `mfc-worker.exe` |
 | Windows x64, AMD GPU | `mfc-worker-amd-windows-x64.zip` | `mfc-worker-amd.exe` |
@@ -24,35 +24,35 @@ Rust-клиент для майнинг-пулов MFChain, поддержива
 | macOS Intel, Metal GPU | `mfc-worker-metal-macos-x64.zip` | `mfc-worker-metal` |
 | Android ARM64, CPU | `mfc-worker-android-arm64.zip` | `mfc-worker` |
 
-GitHub Actions публикует архивы и их контрольные суммы после пуша тега версии. Сборки ветки `master` также выкладывают файлы на странице прогона. [Build worker release archives](https://github.com/lososeg/mfc-worker/actions/workflows/windows-x64.yml)
+GitHub Actions publishes the archives and checksums when a version tag is pushed. Builds on `master` also upload artifacts to the workflow run page. [Build worker release archives](https://github.com/lososeg/mfc-worker/actions/workflows/windows-x64.yml)
 
 ## Windows x64, CPU
 
-Чтобы проверить архив, выполни команду в папке загрузки и сравни значение `Hash` с первыми 64 символами файла `.sha256` без учёта регистра.
+To verify the archive, run this command in the download folder. Compare `Hash` with the first 64 characters in the `.sha256` file, ignoring letter case.
 
 ```powershell
 Get-FileHash -Algorithm SHA256 .\mfc-worker-windows-x64.zip
 ```
 
-Распакуй ZIP, открой PowerShell в распакованной папке и запусти воркер с адресом своего пула и публичным адресом кошелька.
+Extract the ZIP and open PowerShell in the extracted folder. Run the worker with your pool URL and public wallet address.
 
 ```powershell
-.\mfc-worker.exe -pool 'wss://POOL_DOMAIN/v1/work' -name worker-1 -wallet '<публичный адрес MFChain>' -threads 2
+.\mfc-worker.exe -pool 'wss://POOL_DOMAIN/v1/work' -name worker-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS' -threads 2
 ```
 
-`-name` и `-wallet` обязательны. По умолчанию `-pool` указывает на `ws://127.0.0.1:8080/v1/work`, а `-threads` равен `1`. Адрес по умолчанию подходит для локального пула или SSH-туннеля. Для справки запусти `mfc-worker.exe -help`.
+`-name` and `-wallet` are required. `-pool` defaults to `ws://127.0.0.1:8080/v1/work` for a local pool or SSH tunnel, and `-threads` defaults to `1`. Run `mfc-worker.exe -help` for usage.
 
-Внизу консоли закреплена панель CPU с загрузкой, частотой, использованием памяти и температурой. Температура CPU доступна, когда её публикует Windows или запущенный LibreHardwareMonitor либо OpenHardwareMonitor. Общая зона ACPI показана отдельно. Недоступные показания отмечены `N/A`.
+The CPU panel at the bottom of the terminal shows usage, clock speed, memory usage, and temperature. CPU temperature is available when Windows, LibreHardwareMonitor, or OpenHardwareMonitor reports it. The ACPI thermal zone appears separately. Unavailable readings are marked `N/A`.
 
 ## Linux x64
 
-Выбери архив для своего оборудования. Для AMD нужен OpenCL-драйвер с поддержкой OpenCL 1.2, для NVIDIA — драйвер с поддержкой CUDA 12.4. [Инструкция для Linux](docs/linux-quick-start.md)
+Choose the archive for your hardware. AMD GPUs require an OpenCL driver with OpenCL 1.2 support. NVIDIA GPUs require a driver compatible with CUDA 12.4. [Linux quick start](docs/linux-quick-start.md)
 
 ## macOS
 
-Для Apple Silicon выбирай ARM64, для Intel — x64. В каждом ZIP один бинарник и [инструкция](docs/macos-quick-start.md). CPU и Metal можно запускать отдельно с разными именами. Для GPU нужен доступный в macOS Metal-драйвер. Команда `-list-devices` выводит устройства, `-self-test` сверяет GPU №0 с CPU без подключения к пулу. Поддерживаются `-device 0,1` и `-device all`.
+Choose ARM64 for Apple Silicon or x64 for Intel. Each ZIP contains one executable and a quick-start guide. You can run the CPU and Metal workers separately with different names. GPU mining requires Metal support. Use `-list-devices` to list GPUs, `-self-test` to compare GPU 0 with the CPU without connecting to a pool, and `-device 0,1` or `-device all` to select multiple GPUs. [macOS quick start](docs/macos-quick-start.md)
 
-Локальная сборка на Mac с Rust и Xcode Command Line Tools:
+To build on a Mac with Rust and Xcode Command Line Tools, run the following commands.
 
 ```sh
 cargo build --release --bin mfc-worker
@@ -62,82 +62,84 @@ cargo build --release --features metal-gpu --bin mfc-worker-metal
 
 ## Android ARM64
 
-Распакуй `mfc-worker-android-arm64.zip` и запусти бинарник `mfc-worker` в Termux. [Сборка и запуск на Android](docs/android-quick-start.md)
+Extract `mfc-worker-android-arm64.zip` and run `mfc-worker` in Termux. [Build and run on Android](docs/android-quick-start.md)
 
-## AMD GPU на Windows x64
+<a name="amd-gpu-&#1085;&#1072;-windows-x64"></a>
 
-`mfc-worker-amd.exe` требует AMD GPU с драйвером Windows и поддержкой OpenCL 1.2 или новее. Для списка устройств, проверки первой карты и запуска используй PowerShell в папке с EXE.
+## AMD GPU on Windows x64
+
+`mfc-worker-amd.exe` requires an AMD GPU with a Windows driver that supports OpenCL 1.2 or later. Open PowerShell in the folder containing the executable to list devices, test the first GPU, and start mining.
 
 ```powershell
 .\mfc-worker-amd.exe -list-devices
 .\mfc-worker-amd.exe -self-test
-.\mfc-worker-amd.exe -pool 'wss://POOL_DOMAIN/v1/work' -name amd-1 -wallet '<публичный адрес MFChain>' -device all
+.\mfc-worker-amd.exe -pool 'wss://POOL_DOMAIN/v1/work' -name amd-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS' -device all
 ```
 
-`-self-test` сравнивает результаты первой карты с SHA-256 на CPU локально. Без `-device` запускается карта `0`. Для нескольких карт укажи их индексы через запятую, например `-device 0,1`, или используй `-device all`. Каждая карта подключается к тому же пулу со своим заданием и тем же кошельком. При выборе нескольких карт пул видит их как `amd-1-gpu0`, `amd-1-gpu1` и так далее.
+`-self-test` compares the first GPU’s results with CPU SHA-256 results locally. The worker uses device `0` by default. Pass a comma-separated list such as `-device 0,1`, or use `-device all`. Each selected GPU opens its own connection and receives its own jobs using the same wallet address. With multiple GPUs, the pool sees names such as `amd-1-gpu0` and `amd-1-gpu1`.
 
-Строка задания показывает номер блока, размер диапазона nonce, найденные и принятые шары. При смене задания итоговая строка остаётся выше и показывает обработанные nonce и средний хешрейт задания. При работе с несколькими картами строки помечаются индексом GPU.
+The job line shows the block height, nonce range size, and counts of shares found and accepted. When the job changes, the previous line stays visible with the number of nonces processed and the average hashrate for that job. When several GPUs are in use, job lines show the GPU index.
 
-Внизу окна закреплена панель с общим хешрейтом, состоянием и показателями каждой карты. Драйвер AMD ADL передаёт доступные показания температуры GPU и горячей точки, загрузки GPU, частот, занятой VRAM, мощности чипа и оборотов вентилятора. Недоступные поля помечаются `N/A`. При перенаправлении в файл итоговые строки заданий записываются отдельно, а сводка датчиков выводится обычным текстом примерно раз в 10 секунд.
+The panel at the bottom shows total hashrate, status, and readings for each GPU. AMD ADL reports available readings for GPU and hotspot temperature, utilization, clock speeds, VRAM usage, chip power, and fan speed. Unavailable readings are marked `N/A`. When output is redirected to a file, the worker writes each completed job on a separate line and logs a plain-text sensor summary roughly every 10 seconds.
 
-Для сборки из исходников на Windows выполни `cargo build --release --features amd-opencl --bin mfc-worker-amd`. OpenCL загружается из драйвера при запуске, поэтому SDK для сборки не требуется.
+To build from source on Windows, run `cargo build --release --features amd-opencl --bin mfc-worker-amd`. The worker loads OpenCL from the driver at runtime, so the build requires no OpenCL SDK.
 
-## NVIDIA GPU на Windows x64 и Linux x64
+<a name="nvidia-gpu-&#1085;&#1072;-windows-x64-&#1080;-linux-x64"></a>
 
-Для готовой сборки Windows распакуй `mfc-worker-nvidia-windows-x64.zip` и следуй инструкции из архива. [Запуск из ZIP](docs/windows-nvidia-quick-start.txt)
+## NVIDIA GPU on Windows x64 and Linux x64
 
-Для `mfc-worker-nvidia` нужна карта с CUDA Compute Capability 6.0 или выше и драйвер NVIDIA с поддержкой PTX из CUDA 12.4. Для сборки установи Rust, CUDA Toolkit 12.4 и добавь библиотеку NVRTC в путь поиска библиотек. На Windows добавь каталог `bin` CUDA Toolkit в `PATH`, на Linux добавь каталог `lib64` в путь загрузчика. Для запуска готового файла достаточно драйвера NVIDIA. [Список GPU и Compute Capability](https://developer.nvidia.com/cuda/gpus)
+For the Windows release, extract `mfc-worker-nvidia-windows-x64.zip` and follow the guide in the archive. [Windows NVIDIA quick start](docs/windows-nvidia-quick-start.txt)
+
+`mfc-worker-nvidia` requires a GPU with CUDA Compute Capability 6.0 or later and a driver that supports PTX from CUDA 12.4. To build from source, install Rust and CUDA Toolkit 12.4. On Windows, add the toolkit’s `bin` directory to `PATH`. On Linux, add its `lib64` directory to the dynamic library search path. The prebuilt worker only requires the compatible NVIDIA driver. [NVIDIA Compute Capability list](https://developer.nvidia.com/cuda/gpus)
 
 ```powershell
 cargo build --release --features nvidia-cuda --bin mfc-worker-nvidia
 .\target\release\mfc-worker-nvidia.exe -list-devices
 .\target\release\mfc-worker-nvidia.exe -self-test
-.\target\release\mfc-worker-nvidia.exe -pool 'wss://POOL_DOMAIN/v1/work' -name worker-nvidia-1 -wallet '<публичный адрес MFChain>' -device 0
+.\target\release\mfc-worker-nvidia.exe -pool 'wss://POOL_DOMAIN/v1/work' -name worker-nvidia-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS' -device 0
 ```
 
-На Linux путь к файлу — `./target/release/mfc-worker-nvidia`. По умолчанию используется карта `0`. Передай `-device 0,1` или `-device all`, чтобы запустить несколько карт. Пул получает отдельное соединение от каждой карты. Панель показывает хешрейт, состояние и число принятых и отклонённых шар по каждой карте.
+On Linux, the executable is `./target/release/mfc-worker-nvidia`. It uses GPU `0` by default. Use `-device 0,1` or `-device all` for multiple GPUs. Each GPU opens its own connection to the pool. The panel shows each GPU’s hashrate, status, and accepted and rejected share counts.
 
-Команда `-self-test` проверяет результаты первой карты по CPU SHA-256 без подключения к пулу. Ядро SHA-256 адаптировано из оригинального майнера MFChain. [Исходное CUDA-ядро](https://github.com/PavelMuntyan/mfcoin-2/blob/9f569b518d74235d94c9fe80334b359aa0008afd/mining/cuda-sha256.cu)
+`-self-test` compares the first GPU’s results with CPU SHA-256 results without connecting to the pool. The SHA-256 kernel comes from the original MFChain miner. [Original CUDA kernel](https://github.com/PavelMuntyan/mfcoin-2/blob/9f569b518d74235d94c9fe80334b359aa0008afd/mining/cuda-sha256.cu)
 
-## Запуск в Docker
+## Run in Docker
 
-В PowerShell из каталога `mfc-worker` задай параметры подключения и запусти контейнер:
+From the `mfc-worker` directory, run the container with your pool URL and wallet address.
 
 ```powershell
-docker compose run --rm --build worker -pool 'wss://POOL_DOMAIN/v1/work' -name worker-1 -wallet '<публичный адрес MFChain>'
+docker compose run --rm --build worker -pool 'wss://POOL_DOMAIN/v1/work' -name worker-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS'
 ```
 
-Rust на хосте для Docker-сборки не нужен. Адрес пула должен быть доступен из контейнера. Воркеры устанавливают исходящее WebSocket-соединение, поэтому открывать входящие порты для контейнера не нужно.
+The Docker build provides Rust. The container must be able to reach the pool URL. The worker opens an outbound WebSocket connection, so the container requires no inbound ports.
 
-В терминале воркер выводит высоту блока и размер выданного диапазона nonce в компактном виде, например `4M` для четырёх миллионов. Счётчик найденных шар обновляется на месте. В итоговой строке воркер показывает число обработанных nonce в том же формате и средний хешрейт всех потоков. При перенаправлении вывода в файл записываются итоговые строки.
+The terminal shows the block height and the assigned nonce range size, such as `4M` for four million. The share count updates in place. The completed job line shows the number of nonces processed in the same format and the average hashrate across all threads. When output is redirected to a file, completed job lines are written separately.
 
-При потере соединения воркер завершает текущее задание и сообщает, через сколько секунд повторит подключение. Первые пять попыток идут с интервалом 10 секунд, затем воркер пробует раз в минуту. После восстановления связи воркер ждёт новое задание пула, а счётчик попыток сбрасывается. Если пул недоступен при запуске, действует тот же график.
+If the connection drops, the worker stops its current job and shows when it will reconnect. The first five retries are 10 seconds apart. After that, the worker retries once a minute. When the connection returns, it waits for a fresh job and resets its retry counter. The same schedule applies when the pool is unavailable on startup.
 
-Если пул уже запущен нашим `compose.yaml` на той же машине с именем проекта `mfc-pool`, воркер может подключиться к нему по имени сервиса во внутренней сети Docker:
+If the pool runs on the same machine using Docker Compose with the project name `mfc-pool`, connect by service name on its private Docker network.
 
 ```powershell
 docker build -t mfc-worker:local .
-docker run --rm --network mfc-pool_default mfc-worker:local -pool 'ws://pool:8080/v1/work' -name worker-1 -wallet '<публичный адрес MFChain>'
+docker run --rm --network mfc-pool_default mfc-worker:local -pool 'ws://pool:8080/v1/work' -name worker-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS'
 ```
 
-## Запуск на Windows через Cargo
+## Run on Windows with Cargo
 
-Для сборки напрямую нужен актуальный стабильный Rust с Cargo.
-
-Из каталога репозитория выполни в PowerShell:
+Install stable Rust with Cargo and run this command in PowerShell from the repository root.
 
 ```powershell
-cargo run --bin mfc-worker -- -pool 'ws://127.0.0.1:8080/v1/work' -name worker-1 -wallet '<публичный адрес MFChain>'
+cargo run --bin mfc-worker -- -pool 'ws://127.0.0.1:8080/v1/work' -name worker-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS'
 ```
 
-Адрес в примере предназначен для локальной проверки. Для публичного пула укажи его WSS-адрес.
+This URL is for local testing. For a public pool, use its WSS URL.
 
-## Протокол
+## Protocol
 
-В `protocol/` находится отдельный Cargo-пакет `mfc-pool-protocol` с типами сообщений, общими для пула и воркеров.
+The `protocol/` directory contains the `mfc-pool-protocol` Cargo package with message types shared by the pool and workers.
 
-- Подключение к `/v1/work` требует WebSocket-подпротокол `mfc-work-v2` и передаёт `X-Worker-Name` и `X-Payout-Address`. Сессия использует этот адрес для всех своих шар.
-- В сообщении `job` сервер передаёт `jobId`, шаблон с `preHash` и сетевым порогом `target`, порог шар `shareTarget`, высоту блока `blockHeight` и включительный диапазон `nonce`. Границы диапазона передаются десятичными строками. `jobId` идентифицирует конкретное задание, включая выдачи новых диапазонов для того же блока.
-- Воркер считает `SHA-256(preHash || nonce_le64)`. Для хеша не выше `shareTarget` он отправляет `submit_share` с `jobId` и десятичной строкой `nonce`. Сервер возвращает `share_result`.
-- Сообщение `idle` отзывает текущее задание. После исчерпания диапазона воркер запрашивает следующий через `next_range` с текущим `jobId`.
-- При полном переборе диапазона, смене шаблона или отзыве задания воркер передаёт `job_stats` с `jobId`, числом вычислений `hashes` и временем `elapsedMs`. Пул использует эти замеры для размера следующих диапазонов.
+- The `/v1/work` connection requires the `mfc-work-v2` WebSocket subprotocol and sends `X-Worker-Name` and `X-Payout-Address` headers. The session uses that address for all shares.
+- A `job` message includes `jobId`, a template with `preHash` and the network `target`, the share threshold `shareTarget`, the block height `blockHeight`, and an inclusive `nonce` range. The range boundaries are decimal strings. Each `jobId` identifies one assignment, including a new range for the same block.
+- The worker computes `SHA-256(preHash || nonce_le64)`. If the hash is at or below `shareTarget`, the worker sends `submit_share` with `jobId` and `nonce` as a decimal string. The server returns `share_result`.
+- An `idle` message cancels the active job. After exhausting its range, the worker sends `next_range` with the current `jobId`.
+- When the worker exhausts its range or the pool replaces or cancels the job, it sends `job_stats` with `jobId`, the number of hashes computed (`hashes`), and elapsed time (`elapsedMs`). The pool uses these measurements to size later nonce ranges.
