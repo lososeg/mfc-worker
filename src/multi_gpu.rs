@@ -432,7 +432,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn device_sessions_keep_working_independently_through_a_disconnect() {
+    async fn device_sessions_keep_working_independently_through_a_protocol_error() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let uri: Uri = format!("ws://{}/v1/work", listener.local_addr().unwrap())
             .parse()
@@ -475,8 +475,7 @@ mod tests {
             };
             assert_eq!(name0, "rig-gpu0");
             assert_eq!(name1, "rig-gpu1");
-            gpu0.send(Message::Close(None)).await.unwrap();
-            drop(gpu0);
+            gpu0.send(Message::Text("{".into())).await.unwrap();
 
             let target = format!("0x{}", "ff".repeat(32));
             gpu1.send(job_frame(2, "20", "20", &target)).await.unwrap();

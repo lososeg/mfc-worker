@@ -1,6 +1,8 @@
 use std::{
     env,
+    fmt,
     future::pending,
+    ops::RangeInclusive,
     sync::{Arc, atomic::{AtomicU64, Ordering}},
     time::{Duration, Instant as StdInstant},
 };
@@ -148,7 +150,7 @@ async fn run(arguments: args::Arguments) -> Result<()> {
     let (history, mut messages) = tokio::sync::mpsc::unbounded_channel();
     let (mut progress, stats) = Progress::new(None, history);
     let sensors = cpu_telemetry::monitor();
-    let session = drive_cpu(&uri, &headers, &backend, &mut progress);
+    let session = drive_cpu(&uri, &headers, &backend, &mut progress, retry_delay);
     tokio::pin!(session);
     let mut display = Display::new();
     let mut timer = interval(Duration::from_millis(200));
@@ -173,7 +175,13 @@ async fn run(arguments: args::Arguments) -> Result<()> {
     }
 }
 
-async fn drive_cpu(uri: &Uri, headers: &HeaderMap, backend: &Backend, progress: &mut Progress) -> Result<()> {
+async fn drive_cpu(
+    uri: &Uri,
+    headers: &HeaderMap,
+    backend: &Backend,
+    progress: &mut Progress,
+    delay: fn(u8) -> Duration,
+) -> Result<()> {
     let mut retries = 0;
     loop {
         progress.state(State::Connecting);
@@ -191,7 +199,7 @@ async fn drive_cpu(uri: &Uri, headers: &HeaderMap, backend: &Backend, progress: 
             }
             Err(error) => (error, if retries == 0 { Instant::now() } else { attempted_at }),
         };
-        let next_retry = retry_from + retry_delay(retries);
+        let next_retry = retry_from + delay(retries);
         retries = (retries + 1).min(QUICK_RETRIES);
         progress.state(State::Retrying {
             until: next_retry,
@@ -271,6 +279,22 @@ async fn connect_pool_with_tls(
     Ok(socket)
 }
 
+#[derive(Debug)]
+struct InvalidPoolMessage;
+
+impl fmt::Display for InvalidPoolMessage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("invalid pool message")
+    }
+}
+
+fn parse_nonce_range(start: &str, end: &str) -> Result<RangeInclusive<u64>> {
+    let start = start.parse().context("invalid range start")?;
+    let end = end.parse().context("invalid range end")?;
+    ensure!(start <= end, "pool returned an empty nonce range");
+    Ok(start..=end)
+}
+
 async fn run_session(
     mut socket: PoolSocket,
     backend: &Backend,
@@ -285,19 +309,23 @@ async fn run_session(
             tokio::select! {
                 biased;
                 message = socket.next() => match message.transpose()? {
-                    Some(Message::Text(text)) => match serde_json::from_str::<ServerMessage>(&text)? {
+                    Some(Message::Text(text)) => match serde_json::from_str::<ServerMessage>(&text)
+                        .context(InvalidPoolMessage)?
+                    {
                         ServerMessage::Job { job_id, block_height, template, nonce, share_target } => {
                             let received_at = StdInstant::now();
+                            let range = parse_nonce_range(&nonce.start, &nonce.end_inclusive)
+                                .context(InvalidPoolMessage)?;
+                            let pre_hash = decode_hash(&template.pre_hash)
+                                .context("invalid pre-hash").context(InvalidPoolMessage)?;
+                            let share_target = decode_hash(&share_target)
+                                .context("invalid share target").context(InvalidPoolMessage)?;
+                            let nonce_count = u128::from(*range.end()) - u128::from(*range.start()) + 1;
                             if let Some(stats) = finish_active_job(&mut active, progress).await? {
                                 send_worker_message(&mut socket, stats).await?;
                             }
-                            let start: u64 = nonce.start.parse().context("invalid range start")?;
-                            let end: u64 = nonce.end_inclusive.parse().context("invalid range end")?;
-                            ensure!(start <= end, "pool returned an empty nonce range");
-                            let nonce_count = u128::from(end) - u128::from(start) + 1;
                             active = Some(MiningJob::start(
-                                job_id, decode_hash(&template.pre_hash)?, decode_hash(&share_target)?,
-                                start..=end, backend, received_at,
+                                job_id, pre_hash, share_target, range, backend, received_at,
                             ));
                             progress.start(job_id, block_height, nonce_count);
                         }
@@ -346,7 +374,7 @@ async fn run_session(
     progress.finish();
     let reason = match session {
         Ok(reason) => reason,
-        Err(error) if error.is::<WebSocketError>() || error.is::<Elapsed>() => error,
+        Err(error) if error.is::<WebSocketError>() || error.is::<Elapsed>() || error.is::<InvalidPoolMessage>() => error,
         Err(error) => return Err(error),
     };
     mining_result?;
@@ -528,6 +556,47 @@ mod tests {
                 .expect("socket failure should allow another attempt");
         }
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cpu_reconnects_after_invalid_pool_messages_and_submits_work() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("ws://{}/v1/work", listener.local_addr().unwrap()).parse().unwrap();
+        let (messages, _output) = tokio::sync::mpsc::unbounded_channel();
+        let (mut progress, _) = Progress::new(None, messages);
+        let headers = HeaderMap::new();
+        let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default() };
+        let worker = drive_cpu(&uri, &headers, &backend, &mut progress, |_| Duration::from_millis(10));
+        let pool = async {
+            let target = format!("0x{}", "ff".repeat(32));
+            let invalid_messages = [
+                Message::Text("{".into()),
+                job_frame(2, "invalid", "1", &target),
+                job_frame(3, "2", "1", &target),
+                job_frame(4, "0", "1", "invalid"),
+            ];
+            for invalid in invalid_messages {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut socket = accept_worker(tcp).await;
+                socket.send(mock_job(1, "4294967295")).await.unwrap();
+                socket.send(invalid).await.unwrap();
+                // Keep the pool socket open until the worker ends this session itself.
+                assert!(matches!(socket.next().await, None | Some(Err(_))));
+            }
+
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = accept_worker(tcp).await;
+            socket.send(job_frame(5, "42", "42", &target)).await.unwrap();
+            assert!(matches!(receive_worker(&mut socket).await,
+                WorkerMessage::SubmitShare { job_id: 5, nonce } if nonce == "42"));
+        };
+
+        timeout(SOCKET_TIMEOUT, async {
+            tokio::select! {
+                result = worker => panic!("worker stopped instead of reconnecting: {result:?}"),
+                () = pool => {}
+            }
+        }).await.expect("CPU worker did not resume mining");
     }
 
     #[tokio::test]
