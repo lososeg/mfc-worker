@@ -21,7 +21,7 @@ use crate::{
     QUICK_RETRIES,
     args::Arguments,
     connect_pool,
-    console::{Display, rate_label},
+    console::{Display, HashrateWindow, rate_label},
     mining::Backend,
     pool_uri,
     progress::{Progress, State, Statistics},
@@ -117,7 +117,7 @@ struct Row {
     worker: String,
     stats: watch::Receiver<Statistics>,
     completed: Arc<AtomicU64>,
-    previous: u64,
+    hashrate: HashrateWindow,
     rate: f64,
 }
 
@@ -185,7 +185,7 @@ async fn run(arguments: Arguments, inventory: Vec<Device>, vendor: &str) -> Resu
             worker,
             stats,
             completed: completed.clone(),
-            previous: 0,
+            hashrate: HashrateWindow::new(Instant::now(), 0),
             rate: 0.0,
         });
         workers.spawn(supervise(device, uri.clone(), headers, progress, completed));
@@ -312,21 +312,14 @@ async fn render(
     let multiple = rows.len() > 1;
     let mut timer = time::interval(Duration::from_millis(200));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut last_sample = Instant::now();
     loop {
         timer.tick().await;
         let now = Instant::now();
-        let elapsed = now.saturating_duration_since(last_sample);
-        if elapsed >= Duration::from_secs(1) {
-            for row in &mut rows {
-                let hashes = row.completed.load(Ordering::Relaxed);
-                row.rate = hashes.wrapping_sub(row.previous) as f64 / elapsed.as_secs_f64();
-                row.previous = hashes;
-            }
-            last_sample = now;
+        for row in &mut rows {
+            row.rate = row.hashrate.sample(now, row.completed.load(Ordering::Relaxed));
         }
         let total = rows.iter().map(|row| row.rate).sum();
-        let mut panel = vec![format!("{vendor} GPU | Total {:>12}", rate_label(total))];
+        let mut panel = vec![format!("{vendor} GPU | Total (10s) {:>12}", rate_label(total))];
         let mut active = Vec::new();
         #[cfg(all(windows, feature = "amd-opencl"))]
         let readings = sensors.as_ref().map(watch::Receiver::borrow);
@@ -451,7 +444,7 @@ mod tests {
             sessions.spawn(async move {
                 let (history, _messages) = mpsc::unbounded_channel();
                 let (mut progress, _) = Progress::new(Some(index), history);
-                let backend = Backend::Cpu(NonZeroUsize::MIN);
+                let backend = Backend::Cpu { threads: NonZeroUsize::MIN, completed: Arc::default() };
                 drive_device(&uri, &headers, &backend, &mut progress, |_| {
                     Duration::from_millis(50)
                 })

@@ -80,7 +80,7 @@ Extract `mfc-worker-android-arm64.zip` and run `mfc-worker` in Termux. [Build an
 
 The job line shows the block height, nonce range size, and counts of shares found and accepted. When the job changes, the previous line stays visible with the number of nonces processed and the average hashrate for that job. When several GPUs are in use, job lines show the GPU index.
 
-The panel at the bottom shows total hashrate, status, and readings for each GPU. AMD ADL reports available readings for GPU and hotspot temperature, utilization, clock speeds, VRAM usage, chip power, and fan speed. Unavailable readings are marked `N/A`. When output is redirected to a file, the worker writes each completed job on a separate line and logs a plain-text sensor summary roughly every 10 seconds.
+The panel at the bottom shows the average hashrate over the last 10 seconds for each GPU and across all selected GPUs, along with status and sensor readings. AMD ADL reports available readings for GPU and hotspot temperature, utilization, clock speeds, VRAM usage, chip power, and fan speed. Unavailable readings are marked `N/A`. When output is redirected to a file, the worker writes each completed job on a separate line and logs a plain-text sensor summary roughly every 10 seconds.
 
 To build from source on Windows, run `cargo build --release --features amd-opencl --bin mfc-worker-amd`. The worker loads OpenCL from the driver at runtime, so the build requires no OpenCL SDK.
 
@@ -131,7 +131,7 @@ docker compose run --rm --build worker -pool 'wss://POOL_DOMAIN/v1/work' -name w
 
 The Docker build provides Rust. The container must be able to reach the pool URL. The worker opens an outbound WebSocket connection, so the container requires no inbound ports.
 
-The terminal shows the block height and the assigned nonce range size, such as `4M` for four million. The share count updates in place. The completed job line shows the number of nonces processed in the same format and the average hashrate across all threads. When output is redirected to a file, completed job lines are written separately.
+The terminal shows the block height and the assigned nonce range size, such as `4M` for four million. The share count updates in place. The completed job line shows the number of nonces processed in the same format and the average hashrate for that job across all threads. The bottom panel averages the last 10 seconds across all CPU threads. When output is redirected to a file, completed job lines are written separately.
 
 If the connection drops, the worker stops its current job and shows when it will reconnect. The first five retries are 10 seconds apart. After that, the worker retries once a minute. When the connection returns, it waits for a fresh job and resets its retry counter. The same schedule applies when the pool is unavailable on startup.
 

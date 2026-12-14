@@ -1,6 +1,7 @@
 use std::{
     env,
     future::pending,
+    sync::{Arc, atomic::{AtomicU64, Ordering}},
     time::{Duration, Instant as StdInstant},
 };
 
@@ -39,7 +40,7 @@ mod multi_gpu;
 mod nvidia;
 mod progress;
 
-use console::{Display, rate_label, value};
+use console::{Display, HashrateWindow, rate_label, value};
 use mining::{Backend, MiningJob};
 use progress::{Progress, State};
 
@@ -55,8 +56,7 @@ pub async fn run_cpu() -> Result<()> {
         print!("{}", args::HELP);
         return Ok(());
     };
-    let backend = Backend::Cpu(arguments.threads);
-    run(arguments, backend).await
+    run(arguments).await
 }
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
@@ -134,8 +134,10 @@ fn worker_headers(worker: &str, wallet: &str) -> Result<HeaderMap> {
     Ok(headers)
 }
 
-async fn run(arguments: args::Arguments, backend: Backend) -> Result<()> {
+async fn run(arguments: args::Arguments) -> Result<()> {
     let args::Arguments { pool, name: worker, wallet, threads, .. } = arguments;
+    let completed = Arc::new(AtomicU64::new(0));
+    let backend = Backend::Cpu { threads, completed: completed.clone() };
     let uri = pool_uri(&pool)?;
     let headers = worker_headers(&worker, &wallet)?;
     let (history, mut messages) = tokio::sync::mpsc::unbounded_channel();
@@ -146,6 +148,7 @@ async fn run(arguments: args::Arguments, backend: Backend) -> Result<()> {
     let mut display = Display::new();
     let mut timer = interval(Duration::from_millis(200));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut hashrate = HashrateWindow::new(Instant::now(), 0);
     loop {
         let result = tokio::select! {
             result = &mut session => Some(result),
@@ -156,7 +159,8 @@ async fn run(arguments: args::Arguments, backend: Backend) -> Result<()> {
         let active = [stats.job.as_ref().map_or_else(String::new, |job| {
             format!("{}{}", job.headline(), job.confirmed())
         })];
-        let panel = cpu_panel(&worker, threads.get(), &stats, *sensors.borrow(), now);
+        let rate = hashrate.sample(now, completed.load(Ordering::Relaxed));
+        let panel = cpu_panel(&worker, threads.get(), &stats, *sensors.borrow(), now, rate);
         display.refresh(now, &active, &panel, &mut messages)?;
         if let Some(result) = result {
             return result;
@@ -199,11 +203,12 @@ fn cpu_panel(
     stats: &progress::Statistics,
     readings: cpu_telemetry::Sensors,
     now: Instant,
+    rate: f64,
 ) -> Vec<String> {
     let state = stats.state.label(now);
     let shares = format!("+{}/-{}", stats.accepted, stats.rejected);
-    let hashrate = stats.last_rate.map_or_else(|| String::from("N/A"), rate_label);
-    let status = format!("CPU | {worker} | Threads={threads} | {state:<16} | Last job={hashrate:>12} | {shares:>19}");
+    let hashrate = rate_label(rate);
+    let status = format!("CPU | {worker} | Threads={threads} | {state:<16} | 10s={hashrate:>12} | {shares:>19}");
     let measurements = format!(
         "T CPU={:>7} | Load={:>4} | Clock={:>8} | RAM={:>4}",
         value(readings.cpu_temperature.map(|c| format!("{c:.1}")), "°C"),
@@ -436,7 +441,7 @@ mod tests {
         let socket = connect_pool_with_tls(&uri, &headers, Some(trusted)).await.unwrap();
         let (history, _messages) = tokio::sync::mpsc::unbounded_channel();
         let (mut progress, stats) = Progress::new(None, history);
-        let backend = Backend::Cpu(std::num::NonZeroUsize::MIN);
+        let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default() };
         timeout(SOCKET_TIMEOUT, run_session(socket, &backend, &mut progress))
             .await
             .unwrap()
@@ -500,7 +505,8 @@ mod tests {
         let (mut progress, _) = Progress::new(None, messages);
         for _ in 0..2 {
             let socket = connect_pool(&uri, &HeaderMap::new()).await.unwrap();
-            timeout(SOCKET_TIMEOUT, run_session(socket, &Backend::Cpu(std::num::NonZeroUsize::MIN), &mut progress))
+            let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default() };
+            timeout(SOCKET_TIMEOUT, run_session(socket, &backend, &mut progress))
                 .await
                 .expect("worker did not notice the disconnect")
                 .expect("socket failure should allow another attempt");
@@ -530,7 +536,8 @@ mod tests {
         let (messages, _output) = tokio::sync::mpsc::unbounded_channel();
         let (mut progress, _) = Progress::new(None, messages);
         let socket = connect_pool(&uri, &HeaderMap::new()).await.unwrap();
-        timeout(SOCKET_TIMEOUT, run_session(socket, &Backend::Cpu(std::num::NonZeroUsize::MIN), &mut progress))
+        let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default() };
+        timeout(SOCKET_TIMEOUT, run_session(socket, &backend, &mut progress))
             .await.unwrap().unwrap();
         server.await.unwrap();
     }

@@ -49,7 +49,6 @@ pub(crate) struct Statistics {
     pub(crate) accepted: u64,
     pub(crate) rejected: u64,
     pub(crate) job: Option<JobProgress>,
-    pub(crate) last_rate: Option<f64>,
 }
 
 pub(crate) struct Progress {
@@ -68,7 +67,6 @@ impl Progress {
             accepted: 0,
             rejected: 0,
             job: None,
-            last_rate: None,
         });
         let job_prefix = index.map_or_else(String::new, |index| format!("GPU {index} | "));
         (
@@ -145,7 +143,6 @@ impl Progress {
 
     pub(crate) fn record_measurements(&mut self, measurements: Measurements) {
         self.stats.send_modify(|stats| {
-            stats.last_rate = Some(measurements.hashrate());
             if let Some(job) = &mut stats.job {
                 job.record_measurements(measurements);
             }
@@ -320,7 +317,6 @@ mod tests {
             lines.try_recv().unwrap(),
             "Блок #123 | Nonce: 4M | Найдено шар: 1 | Обработано nonce: 2.5M | Хешрейт: 1.25 MH/s | Принято: 1 | Кандидатов в блок: 1"
         );
-        assert_eq!(stats.borrow().last_rate, Some(1_250_000.0));
         assert_eq!(
             stats.borrow().job.as_ref().unwrap().confirmed(),
             " | Принято: 0"

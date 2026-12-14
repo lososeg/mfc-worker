@@ -3,7 +3,7 @@ use std::{
     ops::RangeInclusive,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -17,21 +17,21 @@ use tokio::{
 const BATCH_SIZE: usize = 4096;
 
 pub(crate) enum Backend {
-    Cpu(NonZeroUsize),
+    Cpu { threads: NonZeroUsize, completed: Arc<AtomicU64> },
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
     Metal {
         gpu: Arc<std::sync::Mutex<crate::metal_gpu::GpuMiner>>,
-        completed: Arc<std::sync::atomic::AtomicU64>,
+        completed: Arc<AtomicU64>,
     },
     #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
     Amd {
         gpu: Arc<std::sync::Mutex<crate::amd::GpuMiner>>,
-        completed: Arc<std::sync::atomic::AtomicU64>,
+        completed: Arc<AtomicU64>,
     },
     #[cfg(all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux")))]
     Nvidia {
         gpu: Arc<std::sync::Mutex<crate::nvidia::GpuMiner>>,
-        completed: Arc<std::sync::atomic::AtomicU64>,
+        completed: Arc<AtomicU64>,
     },
 }
 
@@ -72,7 +72,7 @@ impl MiningJob {
         let mut lanes = Vec::new();
 
         match backend {
-            Backend::Cpu(threads) => {
+            Backend::Cpu { threads, completed } => {
                 let stride = threads.get() as u64;
                 let end = *range.end();
                 for index in 0..stride {
@@ -81,8 +81,9 @@ impl MiningJob {
                     };
                     let send = send.clone();
                     let stopped = stopped.clone();
+                    let completed = completed.clone();
                     lanes.push(tokio::task::spawn_blocking(move || {
-                        Ok(search(&pre_hash, &share_target, start..=end, stride, &stopped, &send))
+                        Ok(search(&pre_hash, &share_target, start..=end, stride, &stopped, &completed, &send))
                     }));
                 }
             }
@@ -156,23 +157,28 @@ fn search(
     range: RangeInclusive<u64>,
     stride: u64,
     stopped: &AtomicBool,
+    completed: &AtomicU64,
     send: &mpsc::Sender<u64>,
 ) -> u64 {
     let mut nonce = *range.start();
     let mut hashes = 0_u64;
-    while !stopped.load(Ordering::Relaxed) {
+    let mut reported = 0;
+    'search: while !stopped.load(Ordering::Relaxed) {
         for _ in 0..BATCH_SIZE {
             let hash = hash_nonce(pre_hash, nonce);
             hashes = hashes.saturating_add(1);
             if hash <= *target && send.blocking_send(nonce).is_err() {
-                return hashes;
+                break 'search;
             }
             let Some(next) = nonce.checked_add(stride).filter(|next| next <= range.end()) else {
-                return hashes;
+                break 'search;
             };
             nonce = next;
         }
+        completed.fetch_add(hashes - reported, Ordering::Relaxed);
+        reported = hashes;
     }
+    completed.fetch_add(hashes - reported, Ordering::Relaxed);
     hashes
 }
 
@@ -188,7 +194,7 @@ mod tests {
             [0; 32],
             [u8::MAX; 32],
             first..=u64::MAX,
-            &Backend::Cpu(NonZeroUsize::new(3).unwrap()),
+            &Backend::Cpu { threads: NonZeroUsize::new(3).unwrap(), completed: Arc::default() },
             Instant::now(),
         );
         let mut received = Vec::new();
@@ -202,15 +208,17 @@ mod tests {
 
     #[tokio::test]
     async fn counts_hashes_when_no_shares_pass_the_threshold() {
+        let completed = Arc::new(AtomicU64::new(5));
         let mut job = MiningJob::start(
             0,
             [0; 32],
             [0; 32],
             0..=9,
-            &Backend::Cpu(NonZeroUsize::new(3).unwrap()),
+            &Backend::Cpu { threads: NonZeroUsize::new(3).unwrap(), completed: completed.clone() },
             Instant::now(),
         );
         assert_eq!(job.shares.recv().await, None);
         assert_eq!(job.finish().await.unwrap().hashes, 10);
+        assert_eq!(completed.load(Ordering::Relaxed), 15);
     }
 }

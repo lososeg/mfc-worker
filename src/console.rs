@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     io::{self, BufWriter, IsTerminal, Write},
     time::Duration,
 };
@@ -9,6 +10,40 @@ use crossterm::{
     terminal::{self, Clear, ClearType},
 };
 use tokio::{sync::mpsc, time::Instant};
+
+const HASHRATE_WINDOW: Duration = Duration::from_secs(10);
+
+pub(crate) struct HashrateWindow {
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl HashrateWindow {
+    pub(crate) fn new(now: Instant, completed: u64) -> Self {
+        Self { samples: VecDeque::from([(now, completed)]) }
+    }
+
+    pub(crate) fn sample(&mut self, now: Instant, completed: u64) -> f64 {
+        self.samples.push_back((now, completed));
+        let elapsed = now.saturating_duration_since(self.samples[0].0).min(HASHRATE_WINDOW);
+        if elapsed.is_zero() {
+            self.samples.pop_front();
+            return 0.0;
+        }
+        let cutoff = now - elapsed;
+        while self.samples.get(1).is_some_and(|&(at, _)| at <= cutoff) {
+            self.samples.pop_front();
+        }
+        let (first_at, first_count) = self.samples[0];
+        let mut hashes = completed.wrapping_sub(first_count) as f64;
+        if first_at < cutoff {
+            // Estimate the counter at the window boundary from the samples around it.
+            let (next_at, next_count) = self.samples[1];
+            let fraction = (cutoff - first_at).as_secs_f64() / (next_at - first_at).as_secs_f64();
+            hashes -= next_count.wrapping_sub(first_count) as f64 * fraction;
+        }
+        hashes.max(0.0) / elapsed.as_secs_f64()
+    }
+}
 
 pub(crate) struct Display {
     terminal: bool,
@@ -211,6 +246,16 @@ pub(crate) fn rate_label(rate: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hashrate_uses_the_last_ten_seconds_and_drops_to_zero_when_idle() {
+        let start = Instant::now();
+        let mut rate = HashrateWindow::new(start, 0);
+        assert_eq!(rate.sample(start + Duration::from_secs(2), 200), 100.0);
+        assert_eq!(rate.sample(start + Duration::from_secs(8), 800), 100.0);
+        assert_eq!(rate.sample(start + Duration::from_secs(11), 800), 70.0);
+        assert_eq!(rate.sample(start + Duration::from_secs(21), 800), 0.0);
+    }
 
     #[test]
     fn console_wraps_without_discarding_sensor_values() {
