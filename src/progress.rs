@@ -53,14 +53,15 @@ pub(crate) struct Statistics {
 
 pub(crate) struct Progress {
     stats: watch::Sender<Statistics>,
-    history: mpsc::UnboundedSender<String>,
+    // A full console queue may discard history lines. Network tasks never wait for it.
+    history: mpsc::Sender<String>,
     job_prefix: String,
 }
 
 impl Progress {
     pub(crate) fn new(
         index: Option<usize>,
-        history: mpsc::UnboundedSender<String>,
+        history: mpsc::Sender<String>,
     ) -> (Self, watch::Receiver<Statistics>) {
         let (sender, receiver) = watch::channel(Statistics {
             state: State::Initializing,
@@ -101,11 +102,11 @@ impl Progress {
     }
 
     pub(crate) fn notice(&self, message: String) {
-        let _ = self.history.send(format!("{}{message}", self.job_prefix));
+        let _ = self.history.try_send(format!("{}{message}", self.job_prefix));
     }
 
     fn save_job(&self, job: JobProgress) {
-        let _ = self.history.send(format!(
+        let _ = self.history.try_send(format!(
             "{}{}{}",
             self.job_prefix,
             job.headline(),
@@ -297,7 +298,7 @@ mod tests {
 
     #[test]
     fn job_summary_keeps_nonce_measurements_and_pool_confirmations() {
-        let (history, mut lines) = mpsc::unbounded_channel();
+        let (history, mut lines) = mpsc::channel(8);
         let (mut progress, stats) = Progress::new(None, history);
         progress.start(1, 123, 4_000_000);
         progress.found_share();

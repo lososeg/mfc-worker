@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use tokio::{
     sync::{mpsc, watch},
     task::JoinSet,
-    time::{self, Instant, MissedTickBehavior},
+    time::{self, Instant},
 };
 use tokio_tungstenite::tungstenite::{
     Error as WebSocketError,
@@ -21,7 +21,7 @@ use crate::{
     QUICK_RETRIES,
     args::Arguments,
     connect_pool,
-    console::{Display, HashrateWindow, rate_label},
+    console::{HISTORY_CAPACITY, HashrateWindow, rate_label, start_display},
     mining::Backend,
     pool_uri,
     progress::{Progress, State, Statistics},
@@ -146,7 +146,7 @@ pub(crate) async fn run_metal(arguments: Arguments) -> Result<()> {
     run(arguments, inventory, "Metal").await
 }
 
-async fn run(arguments: Arguments, inventory: Vec<Device>, vendor: &str) -> Result<()> {
+async fn run(arguments: Arguments, inventory: Vec<Device>, vendor: &'static str) -> Result<()> {
     let uri = pool_uri(&arguments.pool)?;
     let indices = arguments.devices.resolve(inventory.len())?;
     let multiple = indices.len() > 1;
@@ -172,7 +172,7 @@ async fn run(arguments: Arguments, inventory: Vec<Device>, vendor: &str) -> Resu
     });
     let mut workers = JoinSet::new();
     let mut rows = Vec::new();
-    let (history, messages) = mpsc::unbounded_channel();
+    let (history, messages) = mpsc::channel(HISTORY_CAPACITY);
     for index in indices {
         let device = inventory[index].clone();
         let worker = name_for(&arguments.name, index, multiple);
@@ -191,14 +191,15 @@ async fn run(arguments: Arguments, inventory: Vec<Device>, vendor: &str) -> Resu
         workers.spawn(supervise(device, uri.clone(), headers, progress, completed));
     }
     drop(history);
-    render(
+    start_console(
         rows,
         vendor,
         #[cfg(all(windows, feature = "amd-opencl"))]
         sensors,
         messages,
-    )
-    .await
+    )?;
+    while workers.join_next().await.is_some() {}
+    Ok(())
 }
 
 #[cfg(all(windows, feature = "amd-opencl"))]
@@ -302,19 +303,14 @@ async fn drive_device(
     }
 }
 
-async fn render(
+fn start_console(
     mut rows: Vec<Row>,
-    vendor: &str,
+    vendor: &'static str,
     #[cfg(all(windows, feature = "amd-opencl"))] sensors: Option<watch::Receiver<Vec<Sensors>>>,
-    mut messages: mpsc::UnboundedReceiver<String>,
+    messages: mpsc::Receiver<String>,
 ) -> Result<()> {
-    let mut display = Display::new();
     let multiple = rows.len() > 1;
-    let mut timer = time::interval(Duration::from_millis(200));
-    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    loop {
-        timer.tick().await;
-        let now = Instant::now();
+    start_display(messages, move |now| {
         for row in &mut rows {
             row.rate = row.hashrate.sample(now, row.completed.load(Ordering::Relaxed));
         }
@@ -341,8 +337,8 @@ async fn render(
                 panel.push(render_amd_sensors(*sensor));
             }
         }
-        display.refresh(now, &active, &panel, &mut messages)?;
-    }
+        (active, panel)
+    }).context("could not start the console thread")
 }
 
 fn render_status(row: &Row, stats: &Statistics, now: Instant) -> String {
@@ -390,7 +386,7 @@ mod tests {
 
     #[test]
     fn gpu_keeps_each_jobs_nonces_and_confirmations_separate() {
-        let (history, mut messages) = mpsc::unbounded_channel();
+        let (history, mut messages) = mpsc::channel(8);
         let (mut gpu, stats) = Progress::new(Some(1), history);
         gpu.start(1, 100, 4_000_000);
         gpu.found_share();
@@ -442,7 +438,7 @@ mod tests {
             let uri = uri.clone();
             let headers = worker_headers(&name_for("rig", index, true), TEST_WALLET).unwrap();
             sessions.spawn(async move {
-                let (history, _messages) = mpsc::unbounded_channel();
+                let (history, _messages) = mpsc::channel(8);
                 let (mut progress, _) = Progress::new(Some(index), history);
                 let backend = Backend::Cpu { threads: NonZeroUsize::MIN, completed: Arc::default() };
                 drive_device(&uri, &headers, &backend, &mut progress, |_| {

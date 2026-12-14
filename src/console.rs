@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
     io::{self, BufWriter, IsTerminal, Write},
+    thread,
     time::Duration,
 };
 
@@ -12,6 +13,8 @@ use crossterm::{
 use tokio::{sync::mpsc, time::Instant};
 
 const HASHRATE_WINDOW: Duration = Duration::from_secs(10);
+const REFRESH_INTERVAL: Duration = Duration::from_millis(200);
+pub(crate) const HISTORY_CAPACITY: usize = 256;
 
 pub(crate) struct HashrateWindow {
     samples: VecDeque<(Instant, u64)>,
@@ -45,15 +48,44 @@ impl HashrateWindow {
     }
 }
 
-pub(crate) struct Display {
+pub(crate) fn start_display(
+    messages: mpsc::Receiver<String>,
+    snapshot: impl FnMut(Instant) -> (Vec<String>, Vec<String>) + Send + 'static,
+) -> io::Result<()> {
+    start_display_with(messages, snapshot, Display::new)
+}
+
+pub(crate) fn start_display_with<W: Write>(
+    mut messages: mpsc::Receiver<String>,
+    mut snapshot: impl FnMut(Instant) -> (Vec<String>, Vec<String>) + Send + 'static,
+    create_display: impl FnOnce() -> Display<W> + Send + 'static,
+) -> io::Result<()> {
+    // A stalled terminal may never return. Keep its thread out of Tokio's shutdown path.
+    thread::Builder::new().name("worker-console".into()).spawn(move || {
+        let mut display = create_display();
+        loop {
+            let now = Instant::now();
+            let (active, panel) = snapshot(now);
+            if display.refresh(now, &active, &panel, &mut messages).is_err()
+                || (messages.is_closed() && messages.is_empty())
+            {
+                return;
+            }
+            thread::sleep(REFRESH_INTERVAL);
+        }
+    })?;
+    Ok(())
+}
+
+pub(crate) struct Display<W> {
     terminal: bool,
-    output: BufWriter<io::Stdout>,
+    output: W,
     console: Console,
     last_snapshot: Option<Instant>,
 }
 
-impl Display {
-    pub(crate) fn new() -> Self {
+impl Display<BufWriter<io::Stdout>> {
+    fn new() -> Self {
         let stdout = io::stdout();
         let terminal = stdout.is_terminal();
         #[cfg(windows)]
@@ -67,16 +99,24 @@ impl Display {
             last_snapshot: None,
         }
     }
+}
 
-    pub(crate) fn refresh(
+impl<W: Write> Display<W> {
+    #[cfg(test)]
+    pub(crate) fn redirected(output: W) -> Self {
+        Self { terminal: false, output, console: Console::default(), last_snapshot: None }
+    }
+
+    fn refresh(
         &mut self,
         now: Instant,
         active: &[String],
         panel: &[String],
-        messages: &mut mpsc::UnboundedReceiver<String>,
+        messages: &mut mpsc::Receiver<String>,
     ) -> io::Result<()> {
         let mut received = Vec::new();
-        while let Ok(message) = messages.try_recv() {
+        for _ in 0..HISTORY_CAPACITY {
+            let Ok(message) = messages.try_recv() else { break };
             received.push(message);
         }
         if self.terminal {

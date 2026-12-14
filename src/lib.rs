@@ -16,7 +16,8 @@ use mfc_pool_protocol::{
 };
 use tokio::{
     net::TcpStream,
-    time::{error::Elapsed, interval, interval_at, sleep_until, timeout, Instant, MissedTickBehavior},
+    sync::mpsc,
+    time::{error::Elapsed, interval_at, sleep_until, timeout, Instant, MissedTickBehavior},
 };
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
@@ -43,7 +44,7 @@ mod multi_gpu;
 mod nvidia;
 mod progress;
 
-use console::{Display, HashrateWindow, rate_label, value};
+use console::{HISTORY_CAPACITY, HashrateWindow, rate_label, start_display, value};
 use mining::{Backend, MiningJob};
 use progress::{Progress, State};
 
@@ -150,32 +151,20 @@ async fn run(arguments: args::Arguments) -> Result<()> {
     let backend = Backend::Cpu { threads, completed: completed.clone() };
     let uri = pool_uri(&pool)?;
     let headers = worker_headers(&worker, &wallet)?;
-    let (history, mut messages) = tokio::sync::mpsc::unbounded_channel();
+    let (history, messages) = mpsc::channel(HISTORY_CAPACITY);
     let (mut progress, stats) = Progress::new(None, history);
     let sensors = cpu_telemetry::monitor();
-    let session = drive_cpu(&uri, &headers, &backend, &mut progress, retry_delay);
-    tokio::pin!(session);
-    let mut display = Display::new();
-    let mut timer = interval(Duration::from_millis(200));
-    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut hashrate = HashrateWindow::new(Instant::now(), 0);
-    loop {
-        let result = tokio::select! {
-            result = &mut session => Some(result),
-            _ = timer.tick() => None,
-        };
-        let now = Instant::now();
+    start_display(messages, move |now| {
         let stats = stats.borrow();
-        let active = [stats.job.as_ref().map_or_else(String::new, |job| {
+        let active = vec![stats.job.as_ref().map_or_else(String::new, |job| {
             format!("{}{}", job.headline(), job.confirmed())
         })];
         let rate = hashrate.sample(now, completed.load(Ordering::Relaxed));
         let panel = cpu_panel(&worker, threads.get(), &stats, *sensors.borrow(), now, rate);
-        display.refresh(now, &active, &panel, &mut messages)?;
-        if let Some(result) = result {
-            return result;
-        }
-    }
+        (active, panel)
+    }).context("could not start the console thread")?;
+    drive_cpu(&uri, &headers, &backend, &mut progress, retry_delay).await
 }
 
 async fn drive_cpu(
@@ -456,6 +445,62 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn cpu_submits_shares_while_console_flush_is_blocked() {
+        use std::io::{self, Write};
+        use tokio::sync::oneshot;
+
+        struct BlockedOutput(Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>);
+        impl Write for BlockedOutput {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if let Some((entered, release)) = self.0.take() {
+                    let _ = entered.send(());
+                    let _ = release.blocking_recv();
+                }
+                Ok(())
+            }
+        }
+
+        let (history, messages) = mpsc::channel(1);
+        let (mut progress, _) = Progress::new(None, history.clone());
+        let (entered, blocked) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        console::start_display_with(messages, |_| (Vec::new(), Vec::new()), move || {
+            console::Display::redirected(BlockedOutput(Some((entered, released))))
+        }).unwrap();
+        timeout(SOCKET_TIMEOUT, blocked).await.unwrap().unwrap();
+        progress.notice("queued while stdout is blocked".into());
+        assert_eq!(history.capacity(), 0);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("ws://{}/v1/work", listener.local_addr().unwrap()).parse().unwrap();
+        let headers = worker_headers("rig", TEST_WALLET).unwrap();
+        let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default() };
+        let worker = drive_cpu(&uri, &headers, &backend, &mut progress, retry_delay);
+        let pool = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = accept_worker(tcp).await;
+            let target = format!("0x{}", "ff".repeat(32));
+            socket.send(job_frame(1, "42", "42", &target)).await.unwrap();
+            assert!(matches!(receive_worker(&mut socket).await,
+                WorkerMessage::SubmitShare { job_id: 1, nonce } if nonce == "42"));
+            assert!(matches!(receive_worker(&mut socket).await, WorkerMessage::JobStats { job_id: 1, .. }));
+            assert!(matches!(receive_worker(&mut socket).await, WorkerMessage::NextRange { job_id: 1 }));
+        };
+        timeout(SOCKET_TIMEOUT, async {
+            tokio::select! {
+                result = worker => panic!("worker stopped while stdout was blocked: {result:?}"),
+                () = pool => {}
+            }
+        }).await.expect("blocked stdout stalled the worker connection");
+        assert_eq!(history.capacity(), 0);
+        release.send(()).unwrap();
+    }
+
     fn loopback_tls() -> (tokio_rustls::TlsAcceptor, Connector) {
         use rustls::{ClientConfig, RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer};
         use std::sync::Arc;
@@ -506,7 +551,7 @@ mod tests {
 
         let headers = worker_headers("tls-worker", TEST_WALLET).unwrap();
         let socket = connect_pool_with_tls(&uri, &headers, Some(trusted)).await.unwrap();
-        let (history, _messages) = tokio::sync::mpsc::unbounded_channel();
+        let (history, _messages) = mpsc::channel(8);
         let (mut progress, stats) = Progress::new(None, history);
         let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default() };
         timeout(SOCKET_TIMEOUT, run_session(socket, &backend, &mut progress))
@@ -568,7 +613,7 @@ mod tests {
             }
         });
 
-        let (messages, _output) = tokio::sync::mpsc::unbounded_channel();
+        let (messages, _output) = mpsc::channel(8);
         let (mut progress, _) = Progress::new(None, messages);
         for _ in 0..2 {
             let socket = connect_pool(&uri, &HeaderMap::new()).await.unwrap();
@@ -585,7 +630,7 @@ mod tests {
     async fn cpu_reconnects_after_invalid_pool_messages_and_submits_work() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let uri = format!("ws://{}/v1/work", listener.local_addr().unwrap()).parse().unwrap();
-        let (messages, _output) = tokio::sync::mpsc::unbounded_channel();
+        let (messages, _output) = mpsc::channel(8);
         let (mut progress, _) = Progress::new(None, messages);
         let headers = HeaderMap::new();
         let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default() };
@@ -641,7 +686,7 @@ mod tests {
             socket.send(Message::Close(None)).await.unwrap();
         });
 
-        let (messages, _output) = tokio::sync::mpsc::unbounded_channel();
+        let (messages, _output) = mpsc::channel(8);
         let (mut progress, _) = Progress::new(None, messages);
         let socket = connect_pool(&uri, &HeaderMap::new()).await.unwrap();
         let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default() };
@@ -711,7 +756,7 @@ mod tests {
             assert!(matches!(receive_worker(&mut socket).await, WorkerMessage::NextRange { job_id: 1 }));
             socket.send(Message::Close(None)).await.unwrap();
         });
-        let (messages, _output) = tokio::sync::mpsc::unbounded_channel();
+        let (messages, _output) = mpsc::channel(8);
         let (mut progress, _) = Progress::new(None, messages);
         let socket = connect_pool(&uri, &HeaderMap::new()).await.unwrap();
         timeout(SOCKET_TIMEOUT, run_session(socket, &backend, &mut progress)).await.unwrap().unwrap();
