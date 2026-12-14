@@ -131,6 +131,8 @@ docker compose run --rm --build worker -pool 'wss://POOL_DOMAIN/v1/work' -name w
 
 The Docker build provides Rust. The container must be able to reach the pool URL. The worker opens an outbound WebSocket connection, so the container requires no inbound ports.
 
+Worker names must be nonblank and fit in 64 printable ASCII bytes. Leave room for the `-gpu0` style suffix when using multiple GPUs. The worker checks the full name before connecting.
+
 The terminal shows the block height and the assigned nonce range size, such as `4M` for four million. The share count updates in place. The completed job line shows the number of nonces processed in the same format and the average hashrate for that job across all threads. The bottom panel averages the last 10 seconds across all CPU threads. When output is redirected to a file, completed job lines are written separately.
 
 If the connection drops, the worker stops its current job and shows when it will reconnect. The first five retries are 10 seconds apart. After that, the worker retries once a minute. When the connection returns, it waits for a fresh job and resets its retry counter. The same schedule applies when the pool is unavailable on startup.

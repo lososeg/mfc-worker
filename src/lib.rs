@@ -45,6 +45,8 @@ use mining::{Backend, MiningJob};
 use progress::{Progress, State};
 
 const PAYOUT_ADDRESS_HEADER: &str = "x-payout-address";
+// Keep in sync with mfc-pool's header validation.
+const MAX_WORKER_NAME_BYTES: usize = 64;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 const QUICK_RETRIES: u8 = 5;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -122,6 +124,9 @@ fn pool_uri(pool: &str) -> Result<Uri> {
 }
 
 fn worker_headers(worker: &str, wallet: &str) -> Result<HeaderMap> {
+    ensure!(worker.len() <= MAX_WORKER_NAME_BYTES && !worker.trim().is_empty()
+        && worker.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' '),
+        "-name must be nonblank and at most {MAX_WORKER_NAME_BYTES} printable ASCII bytes including any GPU suffix");
     let mut headers = HeaderMap::new();
     headers.insert(
         PAYOUT_ADDRESS_HEADER,
@@ -388,6 +393,17 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn worker_name_header_validates_the_full_name_including_a_gpu_suffix() {
+        let at_limit = format!("{}-gpu0", "w".repeat(59));
+        let above_limit = format!("{}-gpu0", "w".repeat(60));
+        let headers = worker_headers(&at_limit, "wallet").unwrap();
+        assert_eq!(headers[WORKER_HEADER].to_str().unwrap(), at_limit);
+        for invalid in ["", " ", "rig\t1", "машина", &above_limit] {
+            assert!(worker_headers(invalid, "wallet").is_err());
+        }
+    }
 
     fn loopback_tls() -> (tokio_rustls::TlsAcceptor, Connector) {
         use rustls::{ClientConfig, RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer};
