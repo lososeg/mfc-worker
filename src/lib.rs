@@ -11,6 +11,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use futures_util::{SinkExt, StreamExt};
 use mfc_pool_protocol::{
     ServerMessage, WORKER_HEADER, WORK_SUBPROTOCOL, WorkerMessage,
+    address::decode_account,
     pow::decode_hash,
 };
 use tokio::{
@@ -129,6 +130,8 @@ fn worker_headers(worker: &str, wallet: &str) -> Result<HeaderMap> {
     ensure!(worker.len() <= MAX_WORKER_NAME_BYTES && !worker.trim().is_empty()
         && worker.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' '),
         "-name must be nonblank and at most {MAX_WORKER_NAME_BYTES} printable ASCII bytes including any GPU suffix");
+    ensure!(decode_account(wallet).is_some(),
+        "-wallet must be a public MFChain address or a 0x-prefixed 32-byte AccountId");
     let mut headers = HeaderMap::new();
     headers.insert(
         PAYOUT_ADDRESS_HEADER,
@@ -422,14 +425,34 @@ mod tests {
 
     use super::*;
 
+    pub(super) const TEST_WALLET: &str = "tmfcx1qr0q6mcy33zau35pvz8qnt87z02mzmrp04ehd7n0d4m67rg8c4axwyt737x";
+
     #[test]
     fn worker_name_header_validates_the_full_name_including_a_gpu_suffix() {
         let at_limit = format!("{}-gpu0", "w".repeat(59));
         let above_limit = format!("{}-gpu0", "w".repeat(60));
-        let headers = worker_headers(&at_limit, "wallet").unwrap();
+        let headers = worker_headers(&at_limit, TEST_WALLET).unwrap();
         assert_eq!(headers[WORKER_HEADER].to_str().unwrap(), at_limit);
         for invalid in ["", " ", "rig\t1", "машина", &above_limit] {
-            assert!(worker_headers(invalid, "wallet").is_err());
+            assert!(worker_headers(invalid, TEST_WALLET).is_err());
+        }
+    }
+
+    #[test]
+    fn worker_headers_only_include_valid_public_wallets() {
+        let mainnet = "mfcx1qr0q6mcy33zau35pvz8qnt87z02mzmrp04ehd7n0d4m67rg8c4axwm22jed";
+        let hex_account = "0xde0d6f048c45de4681608e09acfe13d5b16c617d7376fa6f6d77af0d07c57a67";
+        for valid in [mainnet, TEST_WALLET, hex_account] {
+            let headers = worker_headers("rig", valid).unwrap();
+            assert_eq!(headers[PAYOUT_ADDRESS_HEADER], valid);
+        }
+
+        let invalid_checksum = format!("{}q", &mainnet[..mainnet.len() - 1]);
+        let uppercase = mainnet.to_ascii_uppercase();
+        for invalid in ["example private recovery words", "0x1234", &invalid_checksum, &uppercase] {
+            let error = worker_headers("rig", invalid).unwrap_err().to_string();
+            assert!(error.starts_with("-wallet must be a public MFChain address"));
+            assert!(!error.contains(invalid));
         }
     }
 
@@ -466,7 +489,7 @@ mod tests {
             let mut socket = accept_worker_with(stream, |request| {
                 assert_eq!(request.uri().path(), mfc_pool_protocol::WORK_PATH);
                 assert_eq!(request.headers()[WORKER_HEADER], "tls-worker");
-                assert_eq!(request.headers()[PAYOUT_ADDRESS_HEADER], "public-wallet");
+                assert_eq!(request.headers()[PAYOUT_ADDRESS_HEADER], TEST_WALLET);
             }).await;
             let target = format!("0x{}", "ff".repeat(32));
             socket.send(job_frame(7, "42", "42", &target)).await.unwrap();
@@ -481,7 +504,7 @@ mod tests {
             socket.send(Message::Close(None)).await.unwrap();
         });
 
-        let headers = worker_headers("tls-worker", "public-wallet").unwrap();
+        let headers = worker_headers("tls-worker", TEST_WALLET).unwrap();
         let socket = connect_pool_with_tls(&uri, &headers, Some(trusted)).await.unwrap();
         let (history, _messages) = tokio::sync::mpsc::unbounded_channel();
         let (mut progress, stats) = Progress::new(None, history);

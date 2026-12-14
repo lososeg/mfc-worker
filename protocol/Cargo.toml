@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+bech32 = "0.11"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"

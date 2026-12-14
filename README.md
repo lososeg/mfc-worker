@@ -42,6 +42,8 @@ Extract the ZIP and open PowerShell in the extracted folder. Run the worker with
 
 `-name` and `-wallet` are required. `-pool` defaults to `ws://127.0.0.1:8080/v1/work` for a local pool or SSH tunnel, and `-threads` defaults to `1`. Run `mfc-worker.exe -help` for usage.
 
+`-wallet` accepts a public MFChain address (`mfcx1…` or `tmfcx1…`) or a 32-byte hex AccountId prefixed with `0x`. The worker validates it before connecting to the pool.
+
 The CPU panel at the bottom of the terminal shows usage, clock speed, memory usage, and temperature. CPU temperature is available when Windows, LibreHardwareMonitor, or OpenHardwareMonitor reports it. The ACPI thermal zone appears separately. Unavailable readings are marked `N/A`.
 
 ## Linux x64

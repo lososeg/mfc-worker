@@ -385,7 +385,7 @@ mod tests {
     use super::*;
     use crate::{
         PAYOUT_ADDRESS_HEADER,
-        tests::{accept_worker_with, job_frame, receive_worker},
+        tests::{TEST_WALLET, accept_worker_with, job_frame, receive_worker},
     };
 
     #[test]
@@ -440,7 +440,7 @@ mod tests {
         let mut sessions = JoinSet::new();
         for index in 0..2 {
             let uri = uri.clone();
-            let headers = worker_headers(&name_for("rig", index, true), "public-wallet").unwrap();
+            let headers = worker_headers(&name_for("rig", index, true), TEST_WALLET).unwrap();
             sessions.spawn(async move {
                 let (history, _messages) = mpsc::unbounded_channel();
                 let (mut progress, _) = Progress::new(Some(index), history);
@@ -457,7 +457,7 @@ mod tests {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let mut name = String::new();
                 let socket = accept_worker_with(tcp, |request| {
-                    assert_eq!(request.headers()[PAYOUT_ADDRESS_HEADER], "public-wallet");
+                    assert_eq!(request.headers()[PAYOUT_ADDRESS_HEADER], TEST_WALLET);
                     name = request.headers()[WORKER_HEADER]
                         .to_str()
                         .unwrap()

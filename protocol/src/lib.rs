@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod address;
 pub mod pow;
 
 pub const WORK_PATH: &str = "/v1/work";
