@@ -40,7 +40,7 @@ Extract the ZIP and open PowerShell in the extracted folder. Run the worker with
 .\mfc-worker.exe -pool 'wss://POOL_DOMAIN/v1/work' -name worker-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS' -threads 2
 ```
 
-`-name` and `-wallet` are required. `-pool` defaults to `ws://127.0.0.1:8080/v1/work` for a local pool or SSH tunnel, and `-threads` defaults to `1`. Run `mfc-worker.exe -help` for usage.
+`-name` and `-wallet` are required. `-pool` defaults to `ws://127.0.0.1:8080/v1/work` for a local pool or SSH tunnel. `-threads` accepts 1 to 256 CPU mining threads and defaults to `1`. Run `mfc-worker.exe -help` for usage.
 
 `-wallet` accepts a public MFChain address (`mfcx1…` or `tmfcx1…`) or a 32-byte hex AccountId prefixed with `0x`. The worker validates it before connecting to the pool.
 

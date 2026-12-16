@@ -38,10 +38,10 @@ jobs:
           Join-Path $env:RUNNER_TEMP "$package/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Test on Windows x64
-        run: cargo test --workspace --features amd-opencl,nvidia-cuda --target x86_64-pc-windows-msvc
+        run: cargo test --locked --workspace --features amd-opencl,nvidia-cuda --target x86_64-pc-windows-msvc
 
       - name: Build CPU, AMD and NVIDIA executables
-        run: cargo build --release --features amd-opencl,nvidia-cuda --bin mfc-worker --bin mfc-worker-amd --bin mfc-worker-nvidia --target x86_64-pc-windows-msvc
+        run: cargo build --locked --release --features amd-opencl,nvidia-cuda --bin mfc-worker --bin mfc-worker-amd --bin mfc-worker-nvidia --target x86_64-pc-windows-msvc
 
       - name: Check that all Windows executables start
         shell: pwsh
@@ -131,10 +131,10 @@ jobs:
           printf 'LD_LIBRARY_PATH=%s\n' "$RUNNER_TEMP/$package/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
       - name: Test on Linux x64
-        run: cargo test --workspace --features amd-opencl,nvidia-cuda --target x86_64-unknown-linux-gnu
+        run: cargo test --locked --workspace --features amd-opencl,nvidia-cuda --target x86_64-unknown-linux-gnu
 
       - name: Build Linux x64 executables
-        run: cargo build --release --features amd-opencl,nvidia-cuda --bin mfc-worker --bin mfc-worker-amd --bin mfc-worker-nvidia --target x86_64-unknown-linux-gnu
+        run: cargo build --locked --release --features amd-opencl,nvidia-cuda --bin mfc-worker --bin mfc-worker-amd --bin mfc-worker-nvidia --target x86_64-unknown-linux-gnu
 
       - name: Check and package Linux workers separately
         shell: bash
@@ -218,7 +218,7 @@ jobs:
           export AR_aarch64_linux_android="$toolchain/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/clang"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS='-C link-arg=--target=aarch64-linux-android21'
-          cargo "+$RUST_VERSION" rustc --release --target aarch64-linux-android --bin mfc-worker -- \
+          cargo "+$RUST_VERSION" rustc --locked --release --target aarch64-linux-android --bin mfc-worker -- \
             -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384
 
           binary=target/aarch64-linux-android/release/mfc-worker
@@ -277,9 +277,9 @@ jobs:
         shell: bash
         run: |
           rustup target add "$TARGET"
-          cargo build --release --target "$TARGET" --bin mfc-worker
-          cargo build --release --target "$TARGET" --features metal-gpu --bin mfc-worker-metal
-          cargo test --workspace --target "$TARGET" --features metal-gpu --no-run
+          cargo build --locked --release --target "$TARGET" --bin mfc-worker
+          cargo build --locked --release --target "$TARGET" --features metal-gpu --bin mfc-worker-metal
+          cargo test --locked --workspace --target "$TARGET" --features metal-gpu --no-run
 
       - name: Run native tests and check Metal when available
         shell: bash
@@ -296,14 +296,14 @@ jobs:
             fi
           done
           xcrun -sdk macosx metal -std=macos-metal2.4 -c src/sha256.metal -o "$RUNNER_TEMP/search.air"
-          cargo test --workspace --target "$TARGET" --features metal-gpu
+          cargo test --locked --workspace --target "$TARGET" --features metal-gpu
           bin="target/$TARGET/release"
           "$bin/mfc-worker" -help
           "$bin/mfc-worker-metal" -help
           if "$bin/mfc-worker-metal" -list-devices >devices.log 2>&1; then
             cat devices.log
             "$bin/mfc-worker-metal" -self-test
-            cargo test --target "$TARGET" --features metal-gpu metal_shares_and_next_range_reach_the_pool -- --ignored
+            cargo test --locked --target "$TARGET" --features metal-gpu metal_shares_and_next_range_reach_the_pool -- --ignored
           else
             cat devices.log
             grep -Fxq 'Error: no Metal GPU found' devices.log

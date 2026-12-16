@@ -3,13 +3,15 @@ use std::num::NonZeroUsize;
 use anyhow::{Context, Result, bail, ensure};
 use mfc_pool_protocol::WORK_PATH;
 
+const MAX_CPU_THREADS: usize = 256;
+
 pub const HELP: &str = "\
 Usage: mfc-worker -name NAME -wallet ADDRESS [-pool URL] [-threads COUNT]
 
   -pool URL       Use wss:// for public pools (default: ws://127.0.0.1:8080/v1/work)
   -name NAME      Worker name displayed by the pool
   -wallet ADDRESS Public MFChain payout address or hex AccountId
-  -threads COUNT  Number of CPU mining threads (default: 1)
+  -threads COUNT  Number of CPU mining threads, 1 to 256 (default: 1)
   -help, -h       Show this help
 
 Double-dash option names are also accepted.
@@ -149,6 +151,7 @@ impl Arguments {
                 .context("-threads must be a positive integer")?
                 .unwrap_or(NonZeroUsize::MIN)
         };
+        ensure!(threads.get() <= MAX_CPU_THREADS, "-threads must be between 1 and {MAX_CPU_THREADS}");
 
         Ok(Some(Self {
             pool: pool.unwrap_or_else(|| format!("ws://127.0.0.1:8080{WORK_PATH}")),
@@ -190,6 +193,17 @@ mod tests {
         assert!(Arguments::parse(["-name", "rig"].map(String::from)).is_err());
         assert!(Arguments::parse(["-name", "-wallet", "account"].map(String::from)).is_err());
         assert!(Arguments::parse(["-name", "rig", "-wallet", "account", "-threads", "0"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn accepts_the_thread_limit_and_rejects_values_above_it() {
+        let parse = |count: usize| {
+            let mut args = ["-name", "rig", "-wallet", "account", "-threads"].map(String::from).to_vec();
+            args.push(count.to_string());
+            Arguments::parse(args)
+        };
+        assert_eq!(parse(MAX_CPU_THREADS).unwrap().unwrap().threads.get(), MAX_CPU_THREADS);
+        assert!(parse(MAX_CPU_THREADS + 1).is_err());
     }
 
     #[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
