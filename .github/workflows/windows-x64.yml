@@ -395,7 +395,8 @@ jobs:
           sha256sum --check "${checksums[@]}"
 
           if ! draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft); then
-            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --draft
+            gh release create "$GITHUB_REF_NAME" --verify-tag \
+              --title "MFChain Worker $GITHUB_REF_NAME" --notes-from-tag --draft
             draft=true
           fi
 
