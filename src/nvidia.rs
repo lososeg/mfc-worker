@@ -29,8 +29,8 @@ pub(crate) struct Device {
 impl Device {
     pub(crate) fn check(&self) -> Result<()> {
         ensure!(
-            self.capability >= (6, 0),
-            "CUDA device {} ({}) requires compute capability 6.0 or higher",
+            self.capability >= (5, 0),
+            "CUDA device {} ({}) requires compute capability 5.0 or higher",
             self.ordinal,
             self.name
         );
