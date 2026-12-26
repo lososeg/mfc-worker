@@ -9,7 +9,7 @@ unzip mfc-worker-linux-x64.zip
 
 For AMD use `mfc-worker-amd-linux-x64.zip` and its checksum. You need an AMD GPU, an OpenCL loader, and an AMD OpenCL driver with OpenCL 1.2 and a working kernel compiler.
 
-For NVIDIA use `mfc-worker-nvidia-linux-x64.zip` and its checksum. You need a GPU with compute capability 6.0 or higher and an NVIDIA driver that supports PTX from CUDA 12.4. The executable embeds the compiled CUDA kernel.
+For NVIDIA use `mfc-worker-nvidia-linux-x64.zip` and its checksum. You need a GPU with compute capability 5.0 or higher and an NVIDIA driver that supports PTX from CUDA 12.4. The executable embeds the compiled CUDA kernel.
 
 GPU workers offer `-list-devices` and `-self-test` to check the first card locally. These commands check the AMD worker.
 

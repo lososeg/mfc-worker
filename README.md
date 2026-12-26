@@ -110,7 +110,7 @@ Use an executable for the host OS and architecture, or an executable matching th
 
 For the Windows release, extract `mfc-worker-nvidia-windows-x64.zip` and follow the guide in the archive. [Windows NVIDIA quick start](docs/windows-nvidia-quick-start.txt)
 
-`mfc-worker-nvidia` requires a GPU with CUDA Compute Capability 6.0 or later and a driver that supports PTX from CUDA 12.4. To build from source, install Rust and CUDA Toolkit 12.4. On Windows, add the toolkit’s `bin` directory to `PATH`. On Linux, add its `lib64` directory to the dynamic library search path. The prebuilt worker only requires the compatible NVIDIA driver. [NVIDIA Compute Capability list](https://developer.nvidia.com/cuda/gpus)
+`mfc-worker-nvidia` requires a GPU with CUDA Compute Capability 5.0 or later and a driver that supports PTX from CUDA 12.4. To build from source, install Rust and CUDA Toolkit 12.4. On Windows, add the toolkit’s `bin` directory to `PATH`. On Linux, add its `lib64` directory to the dynamic library search path. The prebuilt worker only requires the compatible NVIDIA driver. [NVIDIA Compute Capability list](https://developer.nvidia.com/cuda/gpus)
 
 ```powershell
 cargo build --release --features nvidia-cuda --bin mfc-worker-nvidia

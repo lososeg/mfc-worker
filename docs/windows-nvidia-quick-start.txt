@@ -1,7 +1,7 @@
 mfc-worker NVIDIA GPU for Windows x64
 
 Extract the ZIP and open PowerShell in the extracted folder. You need an
-NVIDIA GPU with compute capability 6.0 or higher and an NVIDIA driver
+NVIDIA GPU with compute capability 5.0 or higher and an NVIDIA driver
 compatible with CUDA 12.4. The executable includes the compiled CUDA kernel.
 
 List CUDA GPUs and run a local check of GPU #0 against CPU SHA-256.

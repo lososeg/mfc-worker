@@ -24,7 +24,7 @@ fn compile_cuda() {
     let ptx = compile_ptx_with_opts(
         include_str!("src/nvidia_sha256.cu"),
         CompileOptions {
-            arch: Some("compute_60"),
+            arch: Some("compute_50"),
             name: Some("nvidia_sha256.cu".into()),
             ..Default::default()
         },

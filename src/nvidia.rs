@@ -29,8 +29,8 @@ pub(crate) struct Device {
 impl Device {
     pub(crate) fn check(&self) -> Result<()> {
         ensure!(
-            self.capability >= (6, 0),
-            "CUDA device {} ({}) requires compute capability 6.0 or higher",
+            self.capability >= (5, 0),
+            "CUDA device {} ({}) requires compute capability 5.0 or higher",
             self.ordinal,
             self.name
         );
@@ -226,4 +226,23 @@ pub(crate) fn self_test() -> Result<()> {
     }
     println!("CUDA SHA-256 self-test passed on {}", devices[0].name);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Device;
+
+    #[test]
+    fn compute_capability_starts_at_maxwell() {
+        let device = |capability| Device {
+            ordinal: 0,
+            name: "test".into(),
+            capability,
+        };
+
+        assert!(device((3, 7)).check().is_err());
+        assert!(device((5, 0)).check().is_ok());
+        assert!(device((5, 2)).check().is_ok());
+        assert!(device((6, 0)).check().is_ok());
+    }
 }
