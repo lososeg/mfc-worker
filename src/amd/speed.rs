@@ -1,12 +1,12 @@
 use super::{GpuMiner, MIN_BATCH, inventory};
-use crate::args::{AmdLimits, DeviceSelection};
+use crate::args::{Limits, DeviceSelection};
 use anyhow::{Result, ensure};
 use std::time::{Duration, Instant};
 
 pub(crate) fn speed_test(
     devices: DeviceSelection,
     batch: Option<usize>,
-    limits: AmdLimits,
+    limits: Limits,
     seconds: u64,
     limit_ms: u64,
     blocking_reset: bool,

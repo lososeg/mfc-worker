@@ -5,21 +5,41 @@ use mfc_pool_protocol::WORK_PATH;
 
 const MAX_CPU_THREADS: usize = 256;
 
-pub const HELP: &str = "\
+pub(crate) const DEFAULT_CPU_BATCH: usize = 4096;
+
+macro_rules! cpu_help {
+    ($usage:literal, $temperature:literal) => {
+        concat!("\
 Usage: mfc-worker -name NAME -wallet ADDRESS [-pool URL] [-threads COUNT]
+                  [-batch N] [-load PERCENT]", $usage, "
 
   -pool URL       Use wss:// for public pools (default: ws://127.0.0.1:8080/v1/work)
   -name NAME      Worker name displayed by the pool
   -wallet ADDRESS Public MFChain payout address or hex AccountId
   -threads COUNT  Number of CPU mining threads, 1 to 256 (default: 1)
-  -help, -h       Show this help
+  -batch N        Nonces per thread between stop checks, power of two from
+                  64 to 65536 (default: 4096)
+  -load PERCENT   Target active time per thread, 1 to 100 percent (default: 100)
+", $temperature, "  -help, -h       Show this help
 
 Double-dash option names are also accepted.
-";
+")
+    };
+}
+
+#[cfg(not(windows))]
+pub const HELP: &str = cpu_help!("", "");
+#[cfg(windows)]
+pub const HELP: &str = cpu_help!(" [-max-temp C|off]", "  -max-temp C|off CPU temperature target, 40 to 90 °C (default: 85).
+                  Above target, reduce duty by 2 points per fresh reading.
+                  Below target, add 2 points up to -load. At target, hold duty.
+                  With off or no fresh CPU reading, use the requested -load.
+");
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 pub const METAL_HELP: &str = "\
-Usage: mfc-worker-metal -name NAME -wallet ADDRESS [-pool URL] [-device INDEX[,INDEX...]|all]
+Usage: mfc-worker-metal -name NAME -wallet ADDRESS [-pool URL] [-device LIST]
+                       [-batch auto|N] [-load PERCENT]
        mfc-worker-metal -list-devices
        mfc-worker-metal -self-test
 
@@ -27,6 +47,10 @@ Usage: mfc-worker-metal -name NAME -wallet ADDRESS [-pool URL] [-device INDEX[,I
   -name NAME      Worker name displayed by the pool
   -wallet ADDRESS Public MFChain payout address or hex AccountId
   -device LIST    Metal GPU indices, such as 0,1, or all (default: 0)
+  -batch auto|N   Nonces per launch (default: 8388608). Use a power of two from
+                  131072 to 1073741824 or auto to tune each GPU independently
+                  (98% of best eligible rate, p95 cycle time up to 10 ms).
+  -load PERCENT   Target active time per GPU, 1 to 100 percent (default: 100)
   -list-devices   List Metal GPUs
   -self-test      Verify GPU #0 against CPU SHA-256 without connecting to a pool
   -help, -h       Show this help
@@ -36,10 +60,10 @@ Double-dash option names are also accepted.
 
 #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
 pub const AMD_HELP: &str = "\
-Usage: mfc-worker-amd -name NAME -wallet ADDRESS [-pool URL] [-device LIST] [-gpu-batch auto|N]
-                      [-gpu-load PERCENT] [-max-temp C|off]
-       mfc-worker-amd -speed-test [-device LIST] [-gpu-batch auto|N] [-seconds N]
-                      [-gpu-load PERCENT] [-max-temp C|off] [-batch-limit-ms N] [-blocking-reset]
+Usage: mfc-worker-amd -name NAME -wallet ADDRESS [-pool URL] [-device LIST] [-batch auto|N]
+                      [-load PERCENT] [-max-temp C|off]
+       mfc-worker-amd -speed-test [-device LIST] [-batch auto|N] [-seconds N]
+                      [-load PERCENT] [-max-temp C|off] [-batch-limit-ms N] [-blocking-reset]
        mfc-worker-amd -list-devices
        mfc-worker-amd -self-test
 
@@ -47,15 +71,15 @@ Usage: mfc-worker-amd -name NAME -wallet ADDRESS [-pool URL] [-device LIST] [-gp
   -name NAME      Worker name displayed by the pool
   -wallet ADDRESS Public MFChain payout address or hex AccountId
   -device LIST    AMD GPU indices, such as 0,1, or all (default: 0)
-  -gpu-batch SIZE Fixed nonces per launch (default: 8388608). Use a power of two
+  -batch SIZE     Fixed nonces per launch (default: 8388608). Use a power of two
                   from 131072 to 1073741824 or auto to tune each GPU independently.
                   Auto selects the smallest batch reaching at least 98% of the
                   best eligible rate on that GPU (p95 batch time up to 10 ms)
-  -gpu-load PERCENT  Target active time per GPU, 1 to 100 percent (default: 100)
+  -load PERCENT      Target active time per GPU, 1 to 100 percent (default: 100)
   -max-temp C|off    GPU temperature target, 40 to 90 °C (default: 85).
                      Above target, reduce duty by 2 percentage points per
                      fresh reading (~1/s). Below target, add 2 points up to
-                     -gpu-load. At target, hold duty. At 0%, pause until cooler.
+                     -load. At target, hold duty. At 0%, pause until cooler.
                      Use off to disable the worker's temperature control.
                      Linux runs without temperature control. The default and
                      numeric settings produce a warning on Linux.
@@ -66,7 +90,7 @@ Usage: mfc-worker-amd -name NAME -wallet ADDRESS [-pool URL] [-device LIST] [-gp
 
 Speed test only:
   -seconds N         Measurement duration in seconds, 1 to 3600 (default: 60)
-  -batch-limit-ms N  p95 limit in ms, 1 to 1000 (default: 10). Requires -gpu-batch auto.
+  -batch-limit-ms N  p95 limit in ms, 1 to 1000 (default: 10). Requires -batch auto.
   -blocking-reset    Reset the result counter with a blocking write for comparison
 
 Double-dash option names are also accepted.
@@ -74,7 +98,8 @@ Double-dash option names are also accepted.
 
 #[cfg(all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub const NVIDIA_HELP: &str = "\
-Usage: mfc-worker-nvidia -name NAME -wallet ADDRESS [-pool URL] [-device INDEX[,INDEX...]|all]
+Usage: mfc-worker-nvidia -name NAME -wallet ADDRESS [-pool URL] [-device LIST]
+                        [-batch auto|N] [-load PERCENT]
        mfc-worker-nvidia -list-devices
        mfc-worker-nvidia -self-test
 
@@ -82,6 +107,10 @@ Usage: mfc-worker-nvidia -name NAME -wallet ADDRESS [-pool URL] [-device INDEX[,
   -name NAME      Worker name displayed by the pool
   -wallet ADDRESS Public MFChain payout address or hex AccountId
   -device LIST    NVIDIA CUDA GPU indices, such as 0,1, or all (default: 0)
+  -batch auto|N   Nonces per launch (default: 8388608). Use a power of two from
+                  131072 to 1073741824 or auto to tune each GPU independently
+                  (98% of best eligible rate, p95 cycle time up to 10 ms).
+  -load PERCENT   Target active time per GPU, 1 to 100 percent (default: 100)
   -list-devices   List visible CUDA devices and their compute capability
   -self-test      Verify GPU #0 against CPU SHA-256 without connecting to a pool
   -help, -h       Show this help
@@ -94,6 +123,8 @@ pub struct Arguments {
     pub name: String,
     pub wallet: String,
     pub threads: NonZeroUsize,
+    pub batch: Option<usize>,
+    pub limits: Limits,
     #[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
     pub devices: DeviceSelection,
 }
@@ -151,6 +182,7 @@ impl Arguments {
 
     fn parse_for(args: impl IntoIterator<Item = String>, gpu: bool) -> Result<Option<Self>> {
         let (mut pool, mut name, mut wallet, mut parallelism) = (None, None, None, None);
+        let (mut batch, mut load, mut max_temp) = (None, None, None);
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let slot = match flag.as_str() {
@@ -158,6 +190,9 @@ impl Arguments {
                 "-name" | "--name" => &mut name,
                 "-wallet" | "--wallet" => &mut wallet,
                 "-threads" | "--threads" if !gpu => &mut parallelism,
+                "-batch" | "--batch" => &mut batch,
+                "-load" | "--load" => &mut load,
+                "-max-temp" | "--max-temp" if !gpu && cfg!(windows) => &mut max_temp,
                 #[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
                 "-device" | "--device" if gpu => &mut parallelism,
                 "-h" | "-help" | "--help" => return Ok(None),
@@ -181,33 +216,80 @@ impl Arguments {
             name: name.context("-name is required")?,
             wallet: wallet.context("-wallet is required")?,
             threads,
+            batch: parse_batch(batch.as_deref(), gpu)?,
+            limits: Limits::parse(load, max_temp, !gpu && cfg!(windows))?,
             #[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
             devices: DeviceSelection::parse(if gpu { parallelism.as_deref().unwrap_or("0") } else { "0" })?,
         }))
     }
 }
 
-#[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AmdLimits {
+pub(crate) struct Limits {
     pub(crate) load: u8,
     pub(crate) max_temp: Option<u8>,
 }
 
-#[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
-impl Default for AmdLimits {
+impl Default for Limits {
     fn default() -> Self {
         Self { load: 100, max_temp: Some(85) }
     }
 }
 
+fn setting<T: std::str::FromStr + std::fmt::Display + Ord>(
+    value: Option<String>, flag: &str, default: T, min: T, max: T,
+) -> Result<T> {
+    let Some(value) = value else { return Ok(default) };
+    value.parse::<T>().ok()
+        .filter(|n| !value.starts_with('+') && n >= &min && n <= &max)
+        .with_context(|| format!("{flag} must be an integer between {min} and {max}"))
+}
+
+impl Limits {
+    fn parse(load: Option<String>, max_temp: Option<String>, thermal: bool) -> Result<Self> {
+        let defaults = Self::default();
+        Ok(Self {
+            load: setting(load, "-load", defaults.load, 1, 100)?,
+            max_temp: match max_temp.as_deref() {
+                None if thermal => defaults.max_temp,
+                None | Some("off") => None,
+                Some(value) => Some(value.parse::<u8>().ok()
+                    .filter(|n| !value.starts_with('+') && (40..=90).contains(n))
+                    .context("-max-temp must be off or an integer between 40 and 90")?),
+            },
+        })
+    }
+}
+
+fn parse_batch(value: Option<&str>, gpu: bool) -> Result<Option<usize>> {
+    let (min, max, default) = match gpu {
+        #[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+        true => {
+            use crate::tuning::{DEFAULT_BATCH, MAX_BATCH, MIN_BATCH};
+            (MIN_BATCH, MAX_BATCH, DEFAULT_BATCH)
+        }
+        _ => (64, 65_536, DEFAULT_CPU_BATCH),
+    };
+    match value {
+        None => Ok(Some(default)),
+        Some("auto") if gpu => Ok(None),
+        Some(value) => {
+            let options = if gpu { "auto or " } else { "" };
+            let size = value.parse::<usize>().ok()
+                .filter(|n| !value.starts_with('+') && n.is_power_of_two() && (min..=max).contains(n))
+                .with_context(|| format!("-batch must be {options}a power of two between {min} and {max}"))?;
+            Ok(Some(size))
+        }
+    }
+}
+
 #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
 pub(crate) enum AmdCommand {
-    Mine(Arguments, Option<usize>, AmdLimits),
+    Mine(Arguments, Option<usize>, Limits),
     SpeedTest {
         devices: DeviceSelection,
         batch: Option<usize>,
-        limits: AmdLimits,
+        limits: Limits,
         seconds: u64,
         limit_ms: u64,
         blocking_reset: bool,
@@ -216,16 +298,7 @@ pub(crate) enum AmdCommand {
 
 #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
 pub(crate) fn parse_amd(command: Vec<String>) -> Result<Option<AmdCommand>> {
-    use crate::amd::tuning::{DEFAULT_BATCH, DEFAULT_LIMIT, MAX_BATCH, MIN_BATCH};
-
-    fn setting<T: std::str::FromStr + std::fmt::Display + Ord>(
-        value: Option<String>, flag: &str, default: T, min: T, max: T,
-    ) -> Result<T> {
-        let Some(value) = value else { return Ok(default) };
-        value.parse::<T>().ok()
-            .filter(|n| !value.starts_with('+') && n >= &min && n <= &max)
-            .with_context(|| format!("{flag} must be an integer between {min} and {max}"))
-    }
+    use crate::tuning::DEFAULT_LIMIT;
 
     let mut args = command.into_iter();
     let mut mining = Vec::new();
@@ -246,8 +319,8 @@ pub(crate) fn parse_amd(command: Vec<String>) -> Result<Option<AmdCommand>> {
                 continue;
             }
             "-device" | "--device" => &mut device,
-            "-gpu-batch" | "--gpu-batch" => &mut batch,
-            "-gpu-load" | "--gpu-load" => &mut load,
+            "-batch" | "--batch" => &mut batch,
+            "-load" | "--load" => &mut load,
             "-max-temp" | "--max-temp" => &mut max_temp,
             "-seconds" | "--seconds" => &mut seconds,
             "-batch-limit-ms" | "--batch-limit-ms" => &mut limit_ms,
@@ -263,27 +336,11 @@ pub(crate) fn parse_amd(command: Vec<String>) -> Result<Option<AmdCommand>> {
         *slot = Some(option_value(&mut args, &flag)?);
     }
 
-    let defaults = AmdLimits::default();
-    let limits = AmdLimits {
-        load: setting(load, "-gpu-load", defaults.load, 1, 100)?,
-        max_temp: match max_temp.as_deref() {
-            None => defaults.max_temp,
-            Some("off") => None,
-            Some(value) => Some(value.parse::<u8>().ok()
-                .filter(|n| !value.starts_with('+') && (40..=90).contains(n))
-                .context("-max-temp must be off or an integer between 40 and 90")?),
-        },
-    };
-    let batch = match batch.as_deref() {
-        None => Some(DEFAULT_BATCH),
-        Some("auto") => None,
-        Some(value) => Some(value.parse::<usize>().ok()
-            .filter(|n| !value.starts_with('+') && n.is_power_of_two() && (MIN_BATCH..=MAX_BATCH).contains(n))
-            .with_context(|| format!("-gpu-batch must be auto or a power of two between {MIN_BATCH} and {MAX_BATCH}"))?),
-    };
+    let limits = Limits::parse(load, max_temp, true)?;
+    let batch = parse_batch(batch.as_deref(), true)?;
     if speed_test {
         ensure!(mining.is_empty(), "-speed-test cannot be combined with -pool, -name or -wallet");
-        ensure!(batch.is_none() || limit_ms.is_none(), "-batch-limit-ms requires -gpu-batch auto");
+        ensure!(batch.is_none() || limit_ms.is_none(), "-batch-limit-ms requires -batch auto");
         return Ok(Some(AmdCommand::SpeedTest {
             devices: DeviceSelection::parse(device.as_deref().unwrap_or("0"))?,
             batch,
@@ -299,7 +356,9 @@ pub(crate) fn parse_amd(command: Vec<String>) -> Result<Option<AmdCommand>> {
     if let Some(device) = device {
         mining.extend(["-device".into(), device]);
     }
-    Ok(Arguments::parse_gpu(mining)?.map(|args| AmdCommand::Mine(args, batch, limits)))
+    Ok(Arguments::parse_gpu(mining)?.map(|args| {
+        AmdCommand::Mine(Arguments { batch, limits, ..args }, batch, limits)
+    }))
 }
 
 #[cfg(test)]
@@ -323,6 +382,70 @@ mod tests {
             .unwrap().unwrap();
         assert_eq!(args.pool, "ws://127.0.0.1:8080/v1/work");
         assert_eq!(args.threads.get(), 1);
+        assert_eq!(args.batch, Some(DEFAULT_CPU_BATCH));
+        assert_eq!(args.limits.load, 100);
+        assert_eq!(args.limits.max_temp, cfg!(windows).then_some(85));
+    }
+
+    fn cpu(options: &str) -> Result<Arguments> {
+        let line = format!("-name rig -wallet account {options}");
+        Arguments::parse(line.split_whitespace().map(String::from))?.context("unexpected help")
+    }
+
+    #[test]
+    fn cpu_controls_are_independent_of_threads() {
+        for size in [64, 4096, 65536] {
+            let args = cpu(&format!("--batch {size} -threads 8 -load 65")).unwrap();
+            assert_eq!(args.threads.get(), 8);
+            assert_eq!(args.batch, Some(size));
+            assert_eq!(args.limits.load, 65);
+        }
+        assert_eq!(cpu("--load 1").unwrap().limits.load, 1);
+        for option in [
+            "-batch auto", "-batch 0", "-batch 32", "-batch 257", "-batch 131072",
+            "-batch +4096", "-batch 512 --batch 512", "-batch --load 100",
+            "-load 0", "--load 101", "-load +1", "-load 90 --load 80",
+            "-gpu-batch 4096", "-gpu-load 50",
+        ] {
+            assert!(cpu(option).is_err(), "{option}");
+        }
+    }
+
+    #[test]
+    fn cpu_temperature_control_is_windows_only() {
+        assert_eq!(HELP.contains("-max-temp"), cfg!(windows));
+        if cfg!(windows) {
+            for (value, expected) in [("40", Some(40)), ("90", Some(90)), ("off", None)] {
+                let args = cpu(&format!("-load 50 --max-temp {value}")).unwrap();
+                assert_eq!(args.limits, Limits { load: 50, max_temp: expected });
+            }
+            for value in ["39", "91", "+85", "85.5", "off --max-temp 85"] {
+                assert!(cpu(&format!("-max-temp {value}")).is_err(), "{value}");
+            }
+        } else {
+            assert!(cpu("-max-temp 85").is_err());
+            assert!(cpu("--max-temp off").is_err());
+        }
+    }
+
+    #[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+    #[test]
+    fn cuda_and_metal_share_gpu_controls_without_temperature_options() {
+        let parse = |options: &str| {
+            let line = format!("-name rig -wallet account {options}");
+            Arguments::parse_gpu(line.split_whitespace().map(String::from))
+        };
+        let args = parse("").unwrap().unwrap();
+        assert_eq!(args.batch, Some(8_388_608));
+        assert_eq!(args.limits, Limits { load: 100, max_temp: None });
+        let args = parse("-device all --load 72 -batch auto").unwrap().unwrap();
+        assert_eq!(args.batch, None);
+        assert_eq!(args.limits.load, 72);
+        assert_eq!(args.devices.resolve(2).unwrap(), [0, 1]);
+        assert_eq!(parse("--batch 131072").unwrap().unwrap().batch, Some(131_072));
+        for option in ["-batch 4096", "-load 0", "-load 101", "-max-temp off", "-threads 4", "-gpu-load 60"] {
+            assert!(parse(option).is_err(), "{option}");
+        }
     }
 
     #[test]
@@ -366,11 +489,12 @@ mod tests {
 
         #[test]
         fn mining_defaults_to_fixed_batches_and_accepts_explicit_auto() {
-            for (suffix, expected) in [("", Some(8_388_608)), (" --gpu-batch auto", None)] {
+            for (suffix, expected) in [("", Some(8_388_608)), (" --batch auto", None)] {
                 let command = format!("-name rig --wallet account -device all{suffix}");
                 let Some(AmdCommand::Mine(args, batch, limits)) = parse(&command).unwrap() else { panic!() };
                 assert_eq!(batch, expected);
-                assert_eq!(limits, AmdLimits { load: 100, max_temp: Some(85) });
+                assert_eq!(limits, Limits { load: 100, max_temp: Some(85) });
+                assert_eq!((args.batch, args.limits), (batch, limits));
                 assert_eq!(args.devices.resolve(2).unwrap(), [0, 1]);
                 assert_eq!(args.name, "rig");
                 assert_eq!(args.wallet, "account");
@@ -382,13 +506,13 @@ mod tests {
         #[test]
         fn accepts_fixed_batch_sizes_including_both_bounds() {
             for size in [131072, 8388608, 1073741824] {
-                let line = format!("-gpu-batch {size} --device 2,0 -name rig -wallet account");
+                let line = format!("-batch {size} --device 2,0 -name rig -wallet account");
                 let Some(AmdCommand::Mine(args, Some(batch), _)) = parse(&line).unwrap() else { panic!() };
                 assert_eq!(batch, size);
                 assert_eq!(args.devices.resolve(3).unwrap(), [2, 0]);
             }
             for value in ["0", "65536", "131073", "2147483648", "2^23", "-1", "+131072", "8388608.0"] {
-                assert!(parse(&format!("-speed-test -gpu-batch {value}")).is_err(), "{value}");
+                assert!(parse(&format!("-speed-test -batch {value}")).is_err(), "{value}");
             }
         }
 
@@ -398,22 +522,22 @@ mod tests {
                 devices, batch: Some(8_388_608), limits, seconds: 60, limit_ms: 10, blocking_reset: false,
             }) = parse("-speed-test").unwrap() else { panic!() };
             assert_eq!(devices.resolve(2).unwrap(), [0]);
-            assert_eq!(limits, AmdLimits { load: 100, max_temp: Some(85) });
+            assert_eq!(limits, Limits { load: 100, max_temp: Some(85) });
 
-            assert!(matches!(parse("-speed-test -gpu-batch auto").unwrap(),
+            assert!(matches!(parse("-speed-test -batch auto").unwrap(),
                 Some(AmdCommand::SpeedTest { batch: None, limit_ms: 10, .. })));
-            assert!(matches!(parse("-speed-test -gpu-batch auto -batch-limit-ms 8").unwrap(),
+            assert!(matches!(parse("-speed-test -batch auto -batch-limit-ms 8").unwrap(),
                 Some(AmdCommand::SpeedTest { batch: None, limit_ms: 8, .. })));
 
-            let line = "--seconds 3600 -device all --batch-limit-ms 1000 --speed-test -gpu-batch auto";
+            let line = "--seconds 3600 -device all --batch-limit-ms 1000 --speed-test -batch auto";
             let Some(AmdCommand::SpeedTest {
                 devices, batch: None, seconds: 3600, limit_ms: 1000, blocking_reset: false, ..
             }) = parse(line).unwrap() else { panic!() };
             assert_eq!(devices.resolve(2).unwrap(), [0, 1]);
 
-            assert!(matches!(parse("-speed-test -seconds 1 -gpu-batch auto -batch-limit-ms 1").unwrap(),
+            assert!(matches!(parse("-speed-test -seconds 1 -batch auto -batch-limit-ms 1").unwrap(),
                 Some(AmdCommand::SpeedTest { seconds: 1, limit_ms: 1, .. })));
-            let line = "-speed-test --device 0,1 --gpu-batch 131072 --blocking-reset";
+            let line = "-speed-test --device 0,1 --batch 131072 --blocking-reset";
             let Some(AmdCommand::SpeedTest {
                 devices, batch: Some(131072), blocking_reset: true, ..
             }) = parse(line).unwrap() else { panic!() };
@@ -423,31 +547,31 @@ mod tests {
         #[test]
         fn gpu_load_applies_to_mining_and_speed_tests() {
             for load in [1, 75, 100] {
-                let line = format!("-name rig -gpu-load {load} -wallet account -device all");
+                let line = format!("-name rig -load {load} -wallet account -device all");
                 let Some(AmdCommand::Mine(_, Some(8_388_608), limits)) = parse(&line).unwrap() else { panic!() };
-                assert_eq!(limits, AmdLimits { load, max_temp: Some(85) });
-                let line = format!("--gpu-load {load} -speed-test -gpu-batch 8388608");
+                assert_eq!(limits, Limits { load, max_temp: Some(85) });
+                let line = format!("--load {load} -speed-test -batch 8388608");
                 assert!(matches!(parse(&line).unwrap(),
                     Some(AmdCommand::SpeedTest { limits: actual, .. }) if actual == limits));
             }
             for value in ["0", "101", "256", "+1", "-1", "80%", "1.5", "auto", "--device 0", ""] {
-                assert!(parse(&format!("-speed-test -gpu-load {value}")).is_err(), "{value}");
+                assert!(parse(&format!("-speed-test -load {value}")).is_err(), "{value}");
             }
-            assert!(parse("-name rig -wallet account -gpu-load 90 --gpu-load 80").is_err());
+            assert!(parse("-name rig -wallet account -load 90 --load 80").is_err());
             assert!(parse("-speed-test -max-temp 85 --max-temp 86").is_err());
-            assert!(parse("-speed-test -max-temp --gpu-load 70").is_err());
+            assert!(parse("-speed-test -max-temp --load 70").is_err());
         }
 
         #[test]
         fn batch_selection_is_independent_of_load_and_temperature_in_both_modes() {
             for (batch, expected) in [
                 ("", Some(8_388_608)),
-                ("-gpu-batch 4194304", Some(4_194_304)),
-                ("-gpu-batch auto", None),
+                ("-batch 4194304", Some(4_194_304)),
+                ("-batch auto", None),
             ] {
                 for (temp, max_temp) in [("78", Some(78)), ("off", None)] {
-                    let flags = format!("{batch} -max-temp {temp} -gpu-load 39");
-                    let limits = AmdLimits { load: 39, max_temp };
+                    let flags = format!("{batch} -max-temp {temp} -load 39");
+                    let limits = Limits { load: 39, max_temp };
                     let live = parse(&format!("-name rig -wallet account {flags}")).unwrap();
                     let test = parse(&format!("-speed-test {flags}")).unwrap();
                     assert!(matches!(live, Some(AmdCommand::Mine(_, b, l)) if (b, l) == (expected, limits)));
@@ -462,10 +586,10 @@ mod tests {
             for max_temp in [40, 75, 85, 90] {
                 let line = format!("-max-temp {max_temp} -name rig -wallet account");
                 let Some(AmdCommand::Mine(_, _, limits)) = parse(&line).unwrap() else { panic!() };
-                assert_eq!(limits, AmdLimits { load: 100, max_temp: Some(max_temp) });
-                let line = format!("-speed-test --max-temp {max_temp} -gpu-load 65");
+                assert_eq!(limits, Limits { load: 100, max_temp: Some(max_temp) });
+                let line = format!("-speed-test --max-temp {max_temp} -load 65");
                 let Some(AmdCommand::SpeedTest { limits, .. }) = parse(&line).unwrap() else { panic!() };
-                assert_eq!(limits, AmdLimits { load: 65, max_temp: Some(max_temp) });
+                assert_eq!(limits, Limits { load: 65, max_temp: Some(max_temp) });
             }
             for value in ["0", "39", "91", "256", "85C", "80.5", "+80", "false", ""] {
                 assert!(parse(&format!("-speed-test -max-temp {value}")).is_err(), "{value}");
@@ -475,12 +599,12 @@ mod tests {
         #[test]
         fn explicit_off_disables_temperature_control_without_changing_gpu_load() {
             for flag in ["-max-temp", "--max-temp"] {
-                let line = format!("-name rig -wallet account {flag} off -gpu-load 70");
+                let line = format!("-name rig -wallet account {flag} off -load 70");
                 let Some(AmdCommand::Mine(_, _, limits)) = parse(&line).unwrap() else { panic!() };
-                assert_eq!(limits, AmdLimits { load: 70, max_temp: None });
+                assert_eq!(limits, Limits { load: 70, max_temp: None });
                 let line = format!("{flag} off -speed-test");
                 let Some(AmdCommand::SpeedTest { limits, .. }) = parse(&line).unwrap() else { panic!() };
-                assert_eq!(limits, AmdLimits { load: 100, max_temp: None });
+                assert_eq!(limits, Limits { load: 100, max_temp: None });
             }
             assert!(parse("-speed-test -max-temp off --max-temp 85").is_err());
             assert!(parse("-speed-test --max-temp off -max-temp off").is_err());
@@ -494,18 +618,18 @@ mod tests {
             for option in [
                 "-pool ws://localhost", "-wallet account", "-name rig", "-threads 2",
                 "-seconds 0", "-seconds 3601", "-seconds 1.5", "-batch-limit-ms 8",
-                "-gpu-batch auto -batch-limit-ms 0", "-gpu-batch auto --batch-limit-ms 1001",
-                "-gpu-batch 131072 -batch-limit-ms 8", "-device 0,0", "--speed-test",
-                "-blocking-reset --blocking-reset", "-gpu-batch auto --gpu-batch 131072",
-                "-seconds 1 --seconds 2", "-device all --device 0", "-gpu-batch", "-seconds --blocking-reset",
+                "-batch auto -batch-limit-ms 0", "-batch auto --batch-limit-ms 1001",
+                "-batch 131072 -batch-limit-ms 8", "-device 0,0", "--speed-test",
+                "-blocking-reset --blocking-reset", "-batch auto --batch 131072",
+                "-seconds 1 --seconds 2", "-device all --device 0", "-batch", "-seconds --blocking-reset",
             ] {
                 assert!(parse(&format!("-speed-test {option}")).is_err(), "{option}");
             }
-            let error = parse("-name --gpu-batch auto rig -wallet account").err().unwrap();
+            let error = parse("-name --batch auto rig -wallet account").err().unwrap();
             assert_eq!(error.to_string(), "missing value for -name");
-            assert!(parse("-wallet account -name rig -gpu-batch --device 0").is_err());
-            assert!(Arguments::parse_gpu(["-name", "rig", "-wallet", "account", "-gpu-batch", "auto"]
-                .map(String::from)).is_err());
+            assert!(parse("-wallet account -name rig -batch --device 0").is_err());
+            assert!(parse("-name rig -wallet account -gpu-batch auto").is_err());
+            assert!(parse("-speed-test -gpu-load 75").is_err());
         }
     }
 }

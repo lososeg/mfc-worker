@@ -134,8 +134,10 @@ def run(args, mode):
             command.extend(["-threads", str(args.threads)])
         else:
             command.extend(["-device", str(args.device)])
-            if args.gpu_batch:
-                command.extend(["-gpu-batch", args.gpu_batch])
+        if args.batch:
+            command.extend(["-batch", args.batch])
+        if args.load is not None:
+            command.extend(["-load", str(args.load)])
         try:
             with subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT) as process:
                 try:
@@ -160,13 +162,16 @@ def main():
     parser.add_argument("--backend", choices=("cpu", "amd", "nvidia", "metal"), default="cpu")
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--device", type=int, default=0)
-    parser.add_argument("--gpu-batch", help="AMD only: auto or a fixed size")
+    parser.add_argument("--batch", help="fixed nonce count, or auto for GPU backends")
+    parser.add_argument("--load", type=int, help="active time percentage, 1 to 100")
     parser.add_argument("--rounds", type=int, default=3, help="required conclusive replacements")
     args = parser.parse_args()
     if args.rounds < 1 or not 1 <= args.threads <= 256:
         parser.error("rounds must be positive and threads must be between 1 and 256")
-    if args.gpu_batch and args.backend != "amd":
-        parser.error("--gpu-batch requires --backend amd")
+    if args.batch == "auto" and args.backend == "cpu":
+        parser.error("--batch auto requires a GPU backend")
+    if args.load is not None and not 1 <= args.load <= 100:
+        parser.error("--load must be between 1 and 100")
     if OLD.prefix != NEW.prefix or [n for n in range(OLD.count) if digest(OLD.prefix, n) <= TARGET] != [BLOCK]:
         raise RuntimeError("Invalid single-block fixture")
 

@@ -259,17 +259,17 @@ def report(log, pause_test):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
-    parser.add_argument("--gpu-batch", help="auto or fixed nonce count; omit to test the default")
-    parser.add_argument("--gpu-load", type=int, help="GPU duty percentage; use 1 with --gpu-batch 4194304 "
-                                                     "for the RX 480 pause interruption check")
+    parser.add_argument("--batch", help="auto or fixed nonce count; omit to test the default")
+    parser.add_argument("--load", type=int, help="GPU duty percentage; use 1 with --batch 4194304 "
+                                                 "for the RX 480 pause interruption check")
     parser.add_argument("--max-temp", help="GPU temperature limit in Celsius or off")
     args = parser.parse_args()
-    pause_test = args.gpu_load == 1 and args.gpu_batch == str(PAUSE_TEST_BATCH)
+    pause_test = args.load == 1 and args.batch == str(PAUSE_TEST_BATCH)
     with socket.create_server(("127.0.0.1", 0)) as listener, tempfile.TemporaryFile() as log:
         command = [str(args.executable.resolve(strict=True)), "-device", "0",
                    "-pool", f"ws://127.0.0.1:{listener.getsockname()[1]}/v1/work",
                    "-name", "local-switch-test", "-wallet", "0x" + "11" * 32]
-        for flag, value in [("-gpu-batch", args.gpu_batch), ("-gpu-load", args.gpu_load),
+        for flag, value in [("-batch", args.batch), ("-load", args.load),
                             ("-max-temp", args.max_temp)]:
             if value is not None:
                 command.extend([flag, str(value)])

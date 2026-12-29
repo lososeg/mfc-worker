@@ -24,8 +24,7 @@ fn pending(block: BlockTemplate) -> (MiningJob, ShareSender) {
         stopped: send.stopped.clone(),
         started_at: Instant::now(),
         lanes: vec![],
-        #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
-        amd_wait: None,
+        pause: send.pause.clone(),
     };
     (job, send)
 }
@@ -123,6 +122,7 @@ async fn cpu_preserves_queued_block_and_counts_each_lane_once() {
         let completed = Arc::new(AtomicU64::new(0));
         check_queued_solution(&Backend::Cpu {
             threads: NonZeroUsize::new(threads).unwrap(),
+            control: Arc::default(),
             completed: completed.clone(),
         })
         .await;

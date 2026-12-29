@@ -14,6 +14,8 @@ mod platform;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Sensors {
+    #[cfg(windows)]
+    pub(crate) sampled_at: Option<std::time::Instant>,
     pub(crate) cpu_temperature: Option<f64>,
     pub(crate) load: Option<f64>,
     pub(crate) clock_mhz: Option<u64>,
@@ -28,6 +30,19 @@ pub(crate) struct Sensors {
     pub(crate) thermal_status: Option<&'static str>,
 }
 
+#[cfg(windows)]
+impl crate::control::thermal::Temperature for Sensors {
+    fn fresh_temperature(self, now: std::time::Instant) -> Option<(std::time::Instant, f64)> {
+        let stamp = self.sampled_at?;
+        if now.saturating_duration_since(stamp) >= Duration::from_secs(3) {
+            return None;
+        }
+        // Generic ACPI zones are not processor temperatures.
+        let temp = self.cpu_temperature.and_then(valid_temperature).filter(|c| *c > 0.)?;
+        Some((stamp, temp))
+    }
+}
+
 pub(crate) fn monitor() -> watch::Receiver<Sensors> {
     let (sender, receiver) = watch::channel(Sensors::default());
     #[cfg(any(windows, target_os = "linux", target_os = "android", target_os = "macos"))]
@@ -38,7 +53,7 @@ pub(crate) fn monitor() -> watch::Receiver<Sensors> {
             if sender.send(sample).is_err() {
                 break;
             }
-            thread::sleep(Duration::from_secs(2));
+            thread::sleep(Duration::from_secs(if cfg!(windows) { 1 } else { 2 }));
         }
     });
     #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "macos")))]

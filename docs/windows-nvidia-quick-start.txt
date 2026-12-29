@@ -18,5 +18,14 @@ GPU 0 is the default. Use -device 0,1 or -device all to run multiple GPUs.
 Each GPU connects separately with the same wallet. With multiple GPUs, the
 pool sees names such as nvidia-1-gpu0 and nvidia-1-gpu1.
 
+Each GPU processes 8388608 nonces per CUDA launch by default. Use -batch N
+to set a power of two from 131072 to 1073741824 or pass -batch auto to tune
+each card independently. Auto selects the smallest batch reaching at least
+98% of the best rate among batches with a p95 cycle time of 10 ms or less.
+
+Use -load N to set the target active time per GPU from 1 to 100% (default
+100%). For example, add -batch auto -load 75 to the mining command. The
+NVIDIA worker does not adjust the load based on temperature.
+
 The console shows job progress, shares found and accepted, and per-GPU
 hash rates. Press Ctrl+C to stop the worker.

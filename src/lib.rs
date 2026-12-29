@@ -30,6 +30,8 @@ use tokio_tungstenite::{
 
 mod args;
 mod console;
+mod control;
+mod cpu_control;
 mod cpu_telemetry;
 #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
 mod amd;
@@ -38,6 +40,10 @@ mod amd_telemetry;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 mod metal_gpu;
 mod mining;
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+mod gpu_batch;
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+mod tuning;
 #[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
 mod multi_gpu;
 #[cfg(all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -150,14 +156,19 @@ fn worker_headers(worker: &str, wallet: &str) -> Result<HeaderMap> {
 }
 
 async fn run(arguments: args::Arguments) -> Result<()> {
-    let args::Arguments { pool, name: worker, wallet, threads, .. } = arguments;
+    let args::Arguments { pool, name: worker, wallet, threads, batch, limits, .. } = arguments;
     let completed = Arc::new(AtomicU64::new(0));
-    let backend = Backend::Cpu { threads, completed: completed.clone() };
+    let control = Arc::new(cpu_control::CpuControl::new(
+        threads.get(), batch.context("CPU requires a fixed batch")?, limits,
+    ));
+    let backend = Backend::Cpu { threads, completed: completed.clone(), control: control.clone() };
     let uri = pool_uri(&pool)?;
     let headers = worker_headers(&worker, &wallet)?;
     let (history, messages) = mpsc::channel(HISTORY_CAPACITY);
     let (mut progress, stats) = Progress::new(None, history);
     let sensors = cpu_telemetry::monitor();
+    #[cfg(windows)]
+    control.monitor(sensors.clone());
     let mut hashrate = HashrateWindow::new(Instant::now(), 0);
     start_display(messages, move |now| {
         let stats = stats.borrow();
@@ -165,7 +176,8 @@ async fn run(arguments: args::Arguments) -> Result<()> {
             format!("{}{}", job.headline(), job.confirmed())
         })];
         let rate = hashrate.sample(now, completed.load(Ordering::Relaxed));
-        let panel = cpu_panel(&worker, threads.get(), &stats, *sensors.borrow(), now, rate);
+        let mut panel = cpu_panel(&worker, threads.get(), &stats, *sensors.borrow(), now, rate);
+        control.append_status(&mut panel);
         (active, panel)
     }).context("could not start the console thread")?;
     drive_cpu(&uri, &headers, &backend, &mut progress, retry_delay).await
@@ -505,7 +517,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let uri = format!("ws://{}/v1/work", listener.local_addr().unwrap()).parse().unwrap();
         let headers = worker_headers("rig", TEST_WALLET).unwrap();
-        let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default() };
+        let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default(), control: Arc::default() };
         let worker = drive_cpu(&uri, &headers, &backend, &mut progress, retry_delay);
         let pool = async {
             let (tcp, _) = listener.accept().await.unwrap();
@@ -579,7 +591,7 @@ mod tests {
         let socket = connect_pool_with_tls(&uri, &headers, Some(trusted)).await.unwrap();
         let (history, _messages) = mpsc::channel(8);
         let (mut progress, stats) = Progress::new(None, history);
-        let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default() };
+        let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default(), control: Arc::default() };
         timeout(SOCKET_TIMEOUT, run_session(socket, &backend, &mut progress))
             .await
             .unwrap()
@@ -643,7 +655,7 @@ mod tests {
         let (mut progress, _) = Progress::new(None, messages);
         for _ in 0..2 {
             let socket = connect_pool(&uri, &HeaderMap::new()).await.unwrap();
-            let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default() };
+            let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default(), control: Arc::default() };
             timeout(SOCKET_TIMEOUT, run_session(socket, &backend, &mut progress))
                 .await
                 .expect("worker did not notice the disconnect")
@@ -659,7 +671,7 @@ mod tests {
         let (messages, _output) = mpsc::channel(8);
         let (mut progress, _) = Progress::new(None, messages);
         let headers = HeaderMap::new();
-        let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default() };
+        let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default(), control: Arc::default() };
         let worker = drive_cpu(&uri, &headers, &backend, &mut progress, |_| Duration::from_millis(10));
         let pool = async {
             let target = format!("0x{}", "ff".repeat(32));
@@ -715,7 +727,7 @@ mod tests {
         let (messages, _output) = mpsc::channel(8);
         let (mut progress, _) = Progress::new(None, messages);
         let socket = connect_pool(&uri, &HeaderMap::new()).await.unwrap();
-        let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default() };
+        let backend = Backend::Cpu { threads: std::num::NonZeroUsize::MIN, completed: Arc::default(), control: Arc::default() };
         timeout(SOCKET_TIMEOUT, run_session(socket, &backend, &mut progress))
             .await.unwrap().unwrap();
         server.await.unwrap();

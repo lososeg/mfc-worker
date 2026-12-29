@@ -1,7 +1,7 @@
 use std::{
     mem::{size_of, size_of_val},
     ptr::null_mut,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use serde::Deserialize;
@@ -20,8 +20,6 @@ use super::{CpuTimes, Sensors, valid_temperature};
 #[derive(Default)]
 pub(super) struct Monitor {
     previous: Option<CpuTimes>,
-    last_temperature_poll: Option<Instant>,
-    temperatures: (Option<f64>, Option<f64>),
 }
 
 impl Monitor {
@@ -31,16 +29,12 @@ impl Monitor {
                 .replace(current)
                 .and_then(|last| current.load_since(last))
         });
-        if self
-            .last_temperature_poll
-            .is_none_or(|last| last.elapsed() >= Duration::from_secs(10))
-        {
-            self.temperatures = temperatures();
-            self.last_temperature_poll = Some(Instant::now());
-        }
+        let sampled_at = Some(Instant::now());
+        let (cpu_temperature, thermal_zone) = temperatures();
         Sensors {
-            cpu_temperature: self.temperatures.0,
-            thermal_zone: self.temperatures.1,
+            sampled_at,
+            cpu_temperature,
+            thermal_zone,
             load,
             clock_mhz: clock(),
             memory_percent: memory_percent(),

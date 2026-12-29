@@ -14,7 +14,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-const BATCH_SIZE: usize = 4096;
+use crate::{control::Pause, cpu_control::CpuControl};
 
 // Share difficulty and the assigned nonce range can change without changing
 // the block. Keep the identity on the job so it cannot survive a disconnect.
@@ -32,17 +32,22 @@ pub(crate) struct BlockTemplate {
 pub(crate) struct ShareSender {
     tx: mpsc::Sender<u64>,
     stopped: Arc<AtomicBool>,
+    pause: Arc<Pause>,
     network_target: Hash,
 }
 
 impl ShareSender {
     pub(crate) fn channel(capacity: usize, network_target: Hash) -> (Self, mpsc::Receiver<u64>) {
         let (tx, rx) = mpsc::channel(capacity);
-        (Self { tx, stopped: Arc::default(), network_target }, rx)
+        (Self { tx, stopped: Arc::default(), pause: Arc::default(), network_target }, rx)
     }
 
     pub(crate) fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn wait(&self, duration: Duration) -> bool {
+        self.pause.interrupted(duration)
     }
 
     fn submit(&self, nonce: u64, hash: &Hash) -> bool {
@@ -80,7 +85,7 @@ impl ShareSender {
 }
 
 pub(crate) enum Backend {
-    Cpu { threads: NonZeroUsize, completed: Arc<AtomicU64> },
+    Cpu { threads: NonZeroUsize, completed: Arc<AtomicU64>, control: Arc<CpuControl> },
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
     Metal {
         gpu: Arc<std::sync::Mutex<crate::metal_gpu::GpuMiner>>,
@@ -105,8 +110,7 @@ pub struct MiningJob {
     stopped: Arc<AtomicBool>,
     started_at: Instant,
     lanes: Vec<JoinHandle<anyhow::Result<u64>>>,
-    #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
-    amd_wait: Option<Arc<crate::amd::Pause>>,
+    pause: Arc<Pause>,
 }
 
 pub(crate) struct Measurements {
@@ -138,11 +142,10 @@ impl MiningJob {
         let (send, shares) = ShareSender::channel(64, block.target);
         let stopped = send.stopped.clone();
         let mut lanes = Vec::new();
-        #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
-        let mut amd_wait = None;
+        let pause = send.pause.clone();
 
         match backend {
-            Backend::Cpu { threads, completed } => {
+            Backend::Cpu { threads, completed, control } => {
                 let stride = threads.get() as u64;
                 let end = *range.end();
                 for index in 0..stride {
@@ -151,8 +154,11 @@ impl MiningJob {
                     };
                     let send = send.clone();
                     let completed = completed.clone();
+                    let control = control.clone();
                     lanes.push(tokio::task::spawn_blocking(move || {
-                        Ok(search(&pre_hash, &share_target, start..=end, stride, &completed, &send))
+                        let mut pacer = control.pacer(index as usize);
+                        pacer.new_job();
+                        Ok(search(&pre_hash, &share_target, start..=end, stride, &completed, &send, &control, &mut pacer))
                     }));
                 }
             }
@@ -167,13 +173,11 @@ impl MiningJob {
             }
             #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
             Backend::Amd { gpu, completed } => {
-                let pause = Arc::new(crate::amd::Pause::default());
-                amd_wait = Some(pause.clone());
                 let gpu = gpu.clone();
                 let completed = completed.clone();
                 lanes.push(tokio::task::spawn_blocking(move || {
                     let mut gpu = gpu.lock().map_err(|_| anyhow::anyhow!("AMD GPU miner lock is poisoned"))?;
-                    gpu.job_received(id, started_at, _range_wait, pause);
+                    gpu.job_received(id, started_at, _range_wait, send.pause.clone());
                     gpu.search(&pre_hash, &share_target, range, &completed, &send)
                 }));
             }
@@ -194,8 +198,7 @@ impl MiningJob {
             stopped,
             started_at,
             lanes,
-            #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
-            amd_wait,
+            pause,
         }
     }
 
@@ -229,10 +232,7 @@ impl MiningJob {
 
     fn cancel_dispatches(&mut self) {
         self.stopped.store(true, Ordering::Relaxed);
-        #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
-        if let Some(wait) = self.amd_wait.take() {
-            wait.cancel();
-        }
+        self.pause.cancel();
     }
 
     fn stop(&mut self) {
@@ -255,26 +255,34 @@ fn search(
     stride: u64,
     completed: &AtomicU64,
     send: &ShareSender,
+    control: &CpuControl,
+    pacer: &mut crate::control::Pacer,
 ) -> u64 {
     let mut nonce = *range.start();
     let mut hashes = 0_u64;
-    let mut reported = 0;
-    'search: while !send.stopped() {
-        for _ in 0..BATCH_SIZE {
+    while let Some(duty) = control.ready(pacer, send) {
+        let started = Instant::now();
+        let before = hashes;
+        let mut finished = false;
+        for _ in 0..control.batch {
             let hash = hash_nonce(pre_hash, nonce);
             hashes = hashes.saturating_add(1);
             if hash <= *target && !send.submit(nonce, &hash) {
-                break 'search;
+                finished = true;
+                break;
             }
             let Some(next) = nonce.checked_add(stride).filter(|next| next <= range.end()) else {
-                break 'search;
+                finished = true;
+                break;
             };
             nonce = next;
         }
-        completed.fetch_add(hashes - reported, Ordering::Relaxed);
-        reported = hashes;
+        pacer.charge(started, started.elapsed(), duty);
+        completed.fetch_add(hashes - before, Ordering::Relaxed);
+        if finished {
+            break;
+        }
     }
-    completed.fetch_add(hashes - reported, Ordering::Relaxed);
     hashes
 }
 
@@ -293,7 +301,7 @@ mod tests {
             BlockTemplate::default(),
             [u8::MAX; 32],
             first..=u64::MAX,
-            &Backend::Cpu { threads: NonZeroUsize::new(3).unwrap(), completed: Arc::default() },
+            &Backend::Cpu { threads: NonZeroUsize::new(3).unwrap(), completed: Arc::default(), control: Arc::default() },
             Instant::now(),
             Duration::ZERO,
         );
@@ -314,7 +322,7 @@ mod tests {
             BlockTemplate::default(),
             [0; 32],
             0..=9,
-            &Backend::Cpu { threads: NonZeroUsize::new(3).unwrap(), completed: completed.clone() },
+            &Backend::Cpu { threads: NonZeroUsize::new(3).unwrap(), completed: completed.clone(), control: Arc::default() },
             Instant::now(),
             Duration::ZERO,
         );

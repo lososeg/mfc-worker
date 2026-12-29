@@ -41,6 +41,7 @@ use crate::{
     amd::PciAddress,
     amd_telemetry::{self, Sensors},
     console::value,
+    control::thermal::Temperature,
 };
 
 #[derive(Clone)]
@@ -119,14 +120,15 @@ struct Row {
     completed: Arc<AtomicU64>,
     hashrate: HashrateWindow,
     rate: f64,
+    load: u8,
     #[cfg(all(windows, feature = "amd-opencl"))]
     thermal: Option<watch::Receiver<(u8, amd::ThermalState)>>,
     #[cfg(all(target_os = "linux", feature = "amd-opencl"))]
-    amd_limits: Option<crate::args::AmdLimits>,
+    amd_limits: Option<crate::args::Limits>,
 }
 
 #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
-pub(crate) async fn run_amd(arguments: Arguments, batch: Option<usize>, limits: crate::args::AmdLimits) -> Result<()> {
+pub(crate) async fn run_amd(arguments: Arguments, batch: Option<usize>, limits: crate::args::Limits) -> Result<()> {
     let inventory = amd::inventory()?.into_iter().map(|mut device| {
         device.batch = batch;
         device.limits = limits;
@@ -143,14 +145,22 @@ pub(crate) async fn run_amd(arguments: Arguments, batch: Option<usize>, limits: 
 pub(crate) async fn run_nvidia(arguments: Arguments) -> Result<()> {
     let inventory = nvidia::inventory()?
         .into_iter()
-        .map(Device::Nvidia)
+        .map(|mut device| {
+            device.batch = arguments.batch;
+            device.load = arguments.limits.load;
+            Device::Nvidia(device)
+        })
         .collect();
     run(arguments, inventory, "NVIDIA").await
 }
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 pub(crate) async fn run_metal(arguments: Arguments) -> Result<()> {
-    let inventory = crate::metal_gpu::inventory()?.into_iter().map(Device::Metal).collect();
+    let inventory = crate::metal_gpu::inventory()?.into_iter().map(|mut device| {
+        device.batch = arguments.batch;
+        device.load = arguments.limits.load;
+        Device::Metal(device)
+    }).collect();
     run(arguments, inventory, "Metal").await
 }
 
@@ -224,6 +234,7 @@ async fn run(arguments: Arguments, inventory: Vec<Device>, vendor: &'static str)
             completed: completed.clone(),
             hashrate: HashrateWindow::new(Instant::now(), 0),
             rate: 0.0,
+            load: arguments.limits.load,
             #[cfg(all(windows, feature = "amd-opencl"))]
             thermal,
             #[cfg(all(target_os = "linux", feature = "amd-opencl"))]
@@ -382,7 +393,7 @@ fn start_console(
                 }
                 continue;
             }
-            panel.push(status);
+            panel.push(format!("{status} | Duty={}%", row.load));
         }
         (active, panel)
     }).context("could not start the console thread")
@@ -575,7 +586,9 @@ mod tests {
             sessions.spawn(async move {
                 let (history, _messages) = mpsc::channel(8);
                 let (mut progress, _) = Progress::new(Some(index), history);
-                let backend = Backend::Cpu { threads: NonZeroUsize::MIN, completed: Arc::default() };
+                let backend = Backend::Cpu {
+                    threads: NonZeroUsize::MIN, completed: Arc::default(), control: Arc::default(),
+                };
                 drive_device(&uri, &headers, &backend, &mut progress, |_| {
                     Duration::from_millis(50)
                 })

@@ -1,11 +1,9 @@
-use std::{
-    ops::RangeInclusive,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::sync::Arc;
 
+use crate::{
+    gpu_batch::{Driver, Miner},
+    tuning::DEFAULT_BATCH,
+};
 use anyhow::{Context, Result, ensure};
 use cudarc::{
     driver::{
@@ -14,9 +12,7 @@ use cudarc::{
     nvrtc::Ptx,
 };
 use mfc_pool_protocol::pow::{Hash, hash_nonce};
-use crate::mining::ShareSender;
 
-const BATCH_SIZE: u32 = 1 << 20;
 const THREADS: u32 = 128;
 
 #[derive(Clone)]
@@ -24,6 +20,8 @@ pub(crate) struct Device {
     ordinal: usize,
     pub(crate) name: String,
     capability: (i32, i32),
+    pub(crate) batch: Option<usize>,
+    pub(crate) load: u8,
 }
 
 impl Device {
@@ -56,6 +54,8 @@ pub(crate) fn inventory() -> Result<Vec<Device>> {
             Ok(Device {
                 ordinal: ordinal as usize,
                 name: result::device::get_name(device)?,
+                batch: Some(DEFAULT_BATCH),
+                load: 100,
                 capability: (
                     unsafe {
                         result::device::get_attribute(
@@ -91,14 +91,14 @@ pub(crate) fn list_devices() -> Result<()> {
     Ok(())
 }
 
-pub(crate) struct GpuMiner {
-    #[cfg(test)]
-    pub(crate) after_dispatch: Option<Box<dyn FnOnce() + Send>>,
+pub(crate) type GpuMiner = Miner<Cuda>;
+
+pub(crate) struct Cuda {
     stream: Arc<CudaStream>,
     function: CudaFunction,
     job: CudaSlice<u32>,
     found: CudaSlice<u32>,
-    offsets: CudaSlice<u32>,
+    offsets: Option<CudaSlice<u32>>,
     host_offsets: Vec<u32>,
 }
 
@@ -111,18 +111,23 @@ impl GpuMiner {
             .load_module(Ptx::from_src(code))
             .context("could not load embedded CUDA kernel; check NVIDIA driver compatibility")?;
         let stream = ctx.default_stream();
-        Ok(Self {
-            #[cfg(test)]
-            after_dispatch: None,
+        let (free, total) = ctx
+            .mem_get_info()
+            .context("could not query NVIDIA GPU memory")?;
+        let max = free.min(total / 2) / size_of::<u32>();
+        let driver = Cuda {
             function: module.load_function("mineShares")?,
             job: stream.alloc_zeros(16)?,
             found: stream.alloc_zeros(1)?,
-            offsets: stream.alloc_zeros(BATCH_SIZE as usize)?,
-            host_offsets: vec![0; BATCH_SIZE as usize],
+            offsets: None,
+            host_offsets: Vec::new(),
             stream,
-        })
+        };
+        Self::configured(driver, device.batch, device.load, max)
     }
+}
 
+impl Driver for Cuda {
     fn set_job(&mut self, pre_hash: &Hash, target: &Hash) -> Result<()> {
         // Both hashes use the same big-endian word order as SHA-256 in the kernel.
         let words: [u32; 16] = std::array::from_fn(|index| {
@@ -135,7 +140,23 @@ impl GpuMiner {
         Ok(())
     }
 
-    fn batch(&mut self, first: u64, count: u32) -> Result<&[u32]> {
+    fn reserve(&mut self, capacity: usize) -> Result<()> {
+        if self.offsets.as_ref().is_none_or(|buf| buf.len() < capacity) {
+            self.offsets = Some(self.stream.alloc_zeros(capacity)?);
+        }
+        Ok(())
+    }
+
+    fn batch(&mut self, first: u64, count: usize, launched: impl FnOnce()) -> Result<&[u32]> {
+        let offsets = self
+            .offsets
+            .as_mut()
+            .context("missing CUDA result buffer")?;
+        ensure!(
+            (1..=offsets.len()).contains(&count),
+            "invalid CUDA batch length"
+        );
+        let count = u32::try_from(count)?;
         self.stream.memset_zeros(&mut self.found)?;
         let launch = LaunchConfig {
             grid_dim: (count.div_ceil(THREADS), 1, 1),
@@ -151,21 +172,22 @@ impl GpuMiner {
                 .arg(&first)
                 .arg(&count)
                 .arg(&mut self.found)
-                .arg(&mut self.offsets)
+                .arg(&mut *offsets)
                 .launch(launch)?;
         }
-        #[cfg(test)]
-        if let Some(notify) = self.after_dispatch.take() {
-            notify();
-        }
+        launched();
         let mut found = [0_u32];
         self.stream.memcpy_dtoh(&self.found, &mut found)?;
         self.stream.synchronize()?;
         ensure!(found[0] <= count, "CUDA returned more shares than nonces");
         let hits = found[0] as usize;
+        self.host_offsets.clear();
         if hits != 0 {
+            // A large dispatch needs host space for hits only.
+            self.host_offsets.try_reserve_exact(hits)?;
+            self.host_offsets.resize(hits, 0);
             self.stream
-                .memcpy_dtoh(&self.offsets.slice(..hits), &mut self.host_offsets[..hits])?;
+                .memcpy_dtoh(&offsets.slice(..hits), &mut self.host_offsets[..hits])?;
             self.stream.synchronize()?;
         }
         let offsets = &self.host_offsets[..hits];
@@ -175,33 +197,6 @@ impl GpuMiner {
         );
         Ok(offsets)
     }
-
-    pub(crate) fn search(
-        &mut self,
-        pre_hash: &Hash,
-        target: &Hash,
-        range: RangeInclusive<u64>,
-        completed: &AtomicU64,
-        shares: &ShareSender,
-    ) -> Result<u64> {
-        let (mut first, end) = range.into_inner();
-        let mut hashes = 0_u64;
-        self.set_job(pre_hash, target)?;
-        while first <= end && !shares.stopped() {
-            let count = (end - first).min(u64::from(BATCH_SIZE - 1)) as u32 + 1;
-            let offsets = self.batch(first, count)?;
-            hashes = hashes.saturating_add(u64::from(count));
-            completed.fetch_add(u64::from(count), Ordering::Relaxed);
-            if !shares.submit_gpu_batch(pre_hash, target, first, count as usize, offsets)? {
-                return Ok(hashes);
-            }
-            let Some(next) = first.checked_add(u64::from(count)) else {
-                break;
-            };
-            first = next;
-        }
-        Ok(hashes)
-    }
 }
 
 pub(crate) fn self_test() -> Result<()> {
@@ -210,11 +205,11 @@ pub(crate) fn self_test() -> Result<()> {
     // Test an unaligned grid at the high end of the nonce space. The last
     // nonce's digest is also used as a target to check inclusive comparison.
     let pre_hash = std::array::from_fn(|index| index as u8);
-    let count = 515;
+    let count = 515_u32;
     let first = u64::MAX - u64::from(count - 1);
     for target in [[0; 32], hash_nonce(&pre_hash, u64::MAX), [u8::MAX; 32]] {
-        miner.set_job(&pre_hash, &target)?;
-        let mut actual = miner.batch(first, count)?.to_vec();
+        miner.driver.set_job(&pre_hash, &target)?;
+        let mut actual = miner.driver.batch(first, count as usize, || {})?.to_vec();
         actual.sort_unstable();
         let expected: Vec<_> = (0..count)
             .filter(|&offset| hash_nonce(&pre_hash, first + u64::from(offset)) <= target)

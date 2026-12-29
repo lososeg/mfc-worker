@@ -17,6 +17,8 @@ Replace the test pool hostname and the public MFChain address. Use one thread fo
 "$HOME/mfc-worker" -pool 'wss://TEST_POOL_HOST/v1/work' -name android-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS' -threads 1
 ```
 
+Use `-load N` to set the target active time per mining thread from 1 to 100% (default 100%). For example, add `-load 50` to target half the time on one thread. Each thread checks for a job change every `4096` nonces by default. Set `-batch N` to a power of two from `64` to `65536` to change that interval. The Android worker shows temperature readings for monitoring only.
+
 After connecting, the worker shows the block height and job size. Each completed job line shows how many nonces were processed and the average hashrate for that job. On the test pool, check accepted shares and `job_stats` for `android-1`. Disable networking on the phone until the reconnect message appears, then enable it again and verify that a new job arrives. Press Ctrl+C to stop. Record the phone model, Android version, thread count, run duration, hashrate after warm-up, and any signs of heating.
 
 The panel at the bottom of Termux shows available CPU temperature, clock speed, usage, and memory readings. Battery temperature and charge are displayed separately. `Thermal` shows the thermal status reported by Android. When a reading is unavailable or Termux lacks access to it, the worker displays `N/A` and keeps running. When output is redirected, the worker logs a plain-text summary roughly every 10 seconds.

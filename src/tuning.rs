@@ -147,12 +147,12 @@ impl Tuner {
     pub(crate) fn failed(&mut self) -> Result<Decision> {
         ensure!(
             self.phase != Phase::Fixed,
-            "fixed AMD batch {} failed",
+            "fixed GPU batch {} failed",
             self.size
         );
         ensure!(
             self.size > MIN_BATCH,
-            "minimum AMD batch {MIN_BATCH} failed"
+            "minimum GPU batch {MIN_BATCH} failed"
         );
         // Don't retry a failed allocation on every periodic probe.
         self.ceiling = self.size / 2;
@@ -369,21 +369,14 @@ mod tests {
 
     #[test]
     fn two_devices_stay_fixed_by_default_and_tune_independently_with_auto() {
-        for (suffix, auto) in [("", false), (" -gpu-batch auto", true)] {
-            let line = format!("-name rig -wallet account -device all{suffix}");
-            let Some(crate::args::AmdCommand::Mine(args, fixed, _)) =
-                crate::args::parse_amd(line.split_whitespace().map(str::to_owned).collect())
-                    .unwrap()
-            else {
-                panic!("expected mining command")
-            };
-            let mut devices = args.devices.resolve(2).unwrap().into_iter().map(|_| {
+        for fixed in [Some(DEFAULT_BATCH), None] {
+            let mut devices = (0..2).map(|_| {
                 let mut tuner = Tuner::new(fixed, DEFAULT_LIMIT, MAX_BATCH);
                 tuner.observe(WARMUP);
                 tuner
             });
             let (mut fast, mut slow) = (devices.next().unwrap(), devices.next().unwrap());
-            if auto {
+            if fixed.is_none() {
                 simulate_pair(fast, slow);
             } else {
                 for (tuner, ms) in [(&mut fast, 7), (&mut slow, 12)] {

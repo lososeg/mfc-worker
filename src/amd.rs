@@ -20,17 +20,18 @@ use opencl3::{
 };
 use tokio::sync::mpsc;
 
-mod control;
 mod speed;
-pub(crate) use control::Pause;
+use crate::control::{self, Pause};
 #[cfg(windows)]
-pub(crate) use control::thermal::State as ThermalState;
-use crate::{args::AmdLimits, mining::ShareSender};
-pub(crate) mod tuning;
+pub(crate) use crate::control::thermal::{State as ThermalState, NO_TEMPERATURE};
+#[cfg(windows)]
+type Monitor = (tokio::sync::watch::Receiver<Vec<crate::amd_telemetry::Sensors>>, usize);
+use crate::{args::Limits, mining::ShareSender};
 pub(crate) use speed::speed_test;
-use tuning::{Decision, Tuner, MIN_BATCH, MAX_BATCH, DEFAULT_LIMIT};
+use crate::tuning::{Decision, Tuner, MIN_BATCH, MAX_BATCH, DEFAULT_LIMIT};
 
 const AMD_VENDOR_ID: u32 = 0x1002;
+#[cfg(not(windows))]
 pub(crate) const NO_TEMPERATURE: &str = "warning: no fresh temperature data, continuing with load limit only";
 
 fn devices() -> Result<Vec<Device>> {
@@ -102,9 +103,9 @@ pub(crate) struct GpuDevice {
     device: Device,
     index: usize,
     pub(crate) batch: Option<usize>,
-    pub(crate) limits: AmdLimits,
+    pub(crate) limits: Limits,
     #[cfg(windows)]
-    pub(crate) monitor: Option<control::thermal::Monitor>,
+    pub(crate) monitor: Option<Monitor>,
     #[cfg(windows)]
     pub(crate) status: Option<tokio::sync::watch::Sender<(u8, ThermalState)>>,
     pub(crate) history: Option<mpsc::Sender<String>>,
@@ -131,7 +132,7 @@ pub(crate) fn inventory() -> Result<Vec<GpuDevice>> {
         }.filter(|pci| pci.device <= 31 && pci.function <= 7);
         let name = name(&device).unwrap_or_else(|_| String::from("AMD GPU"));
         GpuDevice {
-            name, device, pci, index, batch: None, history: None, limits: AmdLimits::default(),
+            name, device, pci, index, batch: None, history: None, limits: Limits::default(),
             #[cfg(windows)]
             monitor: None,
             #[cfg(windows)]
@@ -154,7 +155,7 @@ pub(crate) struct GpuMiner {
     #[cfg(windows)]
     guard: control::Guard,
     #[cfg(windows)]
-    monitor: Option<control::thermal::Monitor>,
+    monitor: Option<Monitor>,
     #[cfg(windows)]
     status: Option<tokio::sync::watch::Sender<(u8, ThermalState)>>,
     blocking_reset: bool,
@@ -243,7 +244,7 @@ impl GpuMiner {
         let sample = rx.borrow()[*slot];
         // The initial watch value precedes the first ADL poll. Let the GPU
         // work at the requested load while waiting for that first reading.
-        if self.guard.waiting_for_poll(&sample) { return; }
+        if self.guard.waiting_for_poll(sample.sampled_at) { return; }
         let old = (self.duty, self.guard.state);
         self.guard.update(sample, Instant::now());
         self.duty = self.guard.load();

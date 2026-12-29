@@ -48,8 +48,8 @@ pub(crate) struct Sensors {
     pub(crate) fan: Option<i32>,
 }
 
-impl Sensors {
-    pub(crate) fn fresh_temperature(self, now: Instant) -> Option<(Instant, f64)> {
+impl crate::control::thermal::Temperature for Sensors {
+    fn fresh_temperature(self, now: Instant) -> Option<(Instant, f64)> {
         let stamp = self.sampled_at?;
         if now.saturating_duration_since(stamp) >= Duration::from_secs(3) {
             return None;
@@ -62,6 +62,9 @@ impl Sensors {
         Some((stamp, hottest))
     }
 
+}
+
+impl Sensors {
     fn sampled(mut self, started_at: Instant) -> Self {
         // A failed poll must not make empty readings look fresh.
         if self != Self::default() {

@@ -27,7 +27,7 @@ impl Pause {
     }
 }
 
-// Charge only completed OpenCL cycles. A late timer wake-up pays for part of
+// Charge only completed cycles. A late timer wake-up pays for part of
 // the following wait. Bound that credit so idle time cannot finance a burst.
 #[derive(Default)]
 pub(crate) struct Pacer {
@@ -79,7 +79,14 @@ impl Pacer {
 #[cfg(windows)]
 pub(crate) mod thermal {
     use super::*;
-    use crate::{amd_telemetry::Sensors, args::AmdLimits};
+    use crate::args::Limits;
+
+    pub(crate) const NO_TEMPERATURE: &str =
+        "warning: no fresh temperature data, continuing with load limit only";
+
+    pub(crate) trait Temperature {
+        fn fresh_temperature(self, now: Instant) -> Option<(Instant, f64)>;
+    }
 
     const DUTY_STEP: u8 = 2;
 
@@ -103,15 +110,13 @@ pub(crate) mod thermal {
                 Self::Limited => "thermal limit",
                 Self::Recovering => "recovering",
                 Self::Cooling => "paused: waiting for temperature below target",
-                Self::Missing => crate::amd::NO_TEMPERATURE,
+                Self::Missing => NO_TEMPERATURE,
             }
         }
     }
 
-    pub(crate) type Monitor = (tokio::sync::watch::Receiver<Vec<Sensors>>, usize);
-
     pub(crate) struct Guard {
-        limits: AmdLimits,
+        limits: Limits,
         started: Instant,
         last: Option<Instant>,
         ceiling: u8,
@@ -120,7 +125,7 @@ pub(crate) mod thermal {
     }
 
     impl Guard {
-        pub(crate) fn new(limits: AmdLimits) -> Self {
+        pub(crate) fn new(limits: Limits) -> Self {
             Self {
                 limits,
                 started: Instant::now(),
@@ -135,9 +140,9 @@ pub(crate) mod thermal {
             }
         }
 
-        pub(crate) fn waiting_for_poll(&self, sensors: &Sensors) -> bool {
+        pub(crate) fn waiting_for_poll(&self, sampled_at: Option<Instant>) -> bool {
             self.state == State::Starting
-                && sensors.sampled_at.is_none()
+                && sampled_at.is_none()
                 && self.started.elapsed() < Duration::from_secs(1)
         }
 
@@ -152,7 +157,7 @@ pub(crate) mod thermal {
             self.last = None;
         }
 
-        pub(crate) fn update(&mut self, sensors: Sensors, now: Instant) {
+        pub(crate) fn update(&mut self, sensors: impl Temperature, now: Instant) {
             let Some(limit) = self.limits.max_temp else {
                 return;
             };
@@ -242,10 +247,10 @@ mod tests {
         assert!(!Pause::default().interrupted(Duration::ZERO));
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "amd-opencl"))]
     mod windows {
         use super::*;
-        use crate::{amd_telemetry::Sensors, args::AmdLimits};
+        use crate::{amd_telemetry::Sensors, args::Limits};
         use thermal::State;
 
         fn reading(at: Instant, temperature: f64) -> Sensors {
@@ -264,7 +269,7 @@ mod tests {
         #[test]
         fn duty_changes_symmetrically_only_on_opposite_sides_of_the_target() {
             let t = Instant::now();
-            let mut gpu = Guard::new(AmdLimits::default());
+            let mut gpu = Guard::new(Limits::default());
             for (i, (temp, load, state)) in [
                 (81., 100, State::Normal),
                 (84.999, 100, State::Normal),
@@ -288,7 +293,7 @@ mod tests {
         #[test]
         fn a_custom_limit_adjusts_only_once_per_reading_in_both_directions() {
             let t = Instant::now();
-            let mut gpu = Guard::new(AmdLimits {
+            let mut gpu = Guard::new(Limits {
                 load: 63,
                 max_temp: Some(80),
             });
@@ -311,8 +316,8 @@ mod tests {
         #[test]
         fn sustained_heat_reaches_zero_and_only_the_affected_card_pauses() {
             let t = Instant::now();
-            let mut first = Guard::new(AmdLimits::default());
-            let mut other = Guard::new(AmdLimits::default());
+            let mut first = Guard::new(Limits::default());
+            let mut other = Guard::new(Limits::default());
             for i in 0..49 {
                 feed(&mut first, t, i, 86.);
                 feed(&mut other, t, i, 70.);
@@ -332,7 +337,7 @@ mod tests {
         fn a_low_or_odd_requested_load_clamps_at_zero_and_the_requested_maximum() {
             let t = Instant::now();
             for load in [1, 2, 3, 39, 99, 100] {
-                let mut gpu = Guard::new(AmdLimits {
+                let mut gpu = Guard::new(Limits {
                     load,
                     max_temp: Some(85),
                 });
@@ -352,7 +357,7 @@ mod tests {
         fn off_ignores_heat_sensor_loss_and_driver_flags_but_preserves_requested_load() {
             let t = Instant::now();
             for load in [1, 48, 100] {
-                let mut gpu = Guard::new(AmdLimits {
+                let mut gpu = Guard::new(Limits {
                     load,
                     max_temp: None,
                 });
@@ -374,7 +379,7 @@ mod tests {
         #[test]
         fn highest_available_temperature_drives_control_even_if_another_sensor_drops_out() {
             let t = Instant::now();
-            let mut gpu = Guard::new(AmdLimits::default());
+            let mut gpu = Guard::new(Limits::default());
             gpu.update(
                 Sensors {
                     hotspot: Some(86.),
@@ -409,7 +414,7 @@ mod tests {
         #[test]
         fn missing_invalid_and_stale_data_clear_limits_and_monitoring_automatically_returns() {
             let t = Instant::now();
-            let mut gpu = Guard::new(AmdLimits {
+            let mut gpu = Guard::new(Limits {
                 load: 62,
                 max_temp: Some(80),
             });

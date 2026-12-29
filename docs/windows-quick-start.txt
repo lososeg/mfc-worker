@@ -13,6 +13,20 @@ mfc-worker CPU for Windows x64
 The executable runs without Rust or Docker. Set -threads to choose how many
 CPU threads to use. The default is 1. Only a public wallet address is required.
 
+Each thread checks for a job change every 4096 nonces by default. To change
+the interval, set -batch N to a power of two from 64 to 65536. Use -load N
+to set the target active time per thread from 1 to 100% (default 100%).
+
+Set -max-temp to a CPU temperature target from 40 to 90 C (default 85).
+Each fresh reading above the target reduces active time by 2 percentage
+points. Below the target it rises by 2 points up to -load. At the target
+it stays unchanged. At 0% the worker pauses until the CPU cools below the
+target. The temperature can exceed the target while the load adjusts.
+
+With a missing or stale CPU reading, the worker uses the requested -load
+and shows a warning in the CPU panel. Use -max-temp off to disable both
+temperature control and the warning. The batch size stays independent.
+
 Current and completed jobs appear above the CPU panel. The panel shows CPU
 temperature, load, clock frequency and memory usage. CPU temperature depends
 on readings exposed by Windows or an active hardware monitor. An ACPI zone
