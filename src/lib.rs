@@ -45,7 +45,7 @@ mod nvidia;
 mod progress;
 
 use console::{HISTORY_CAPACITY, HashrateWindow, rate_label, start_display, value};
-use mining::{Backend, MiningJob};
+use mining::{Backend, BlockTemplate, MiningJob};
 use progress::{Progress, State};
 
 const PAYOUT_ADDRESS_HEADER: &str = "x-payout-address";
@@ -297,8 +297,6 @@ async fn run_session(
     progress: &mut Progress,
 ) -> Result<anyhow::Error> {
     let mut active: Option<MiningJob> = None;
-    #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
-    let mut amd_template = None;
     let mut requested_at: Option<StdInstant> = None;
     let mut heartbeat = interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -315,33 +313,34 @@ async fn run_session(
                             let received_at = StdInstant::now();
                             let range = parse_nonce_range(&nonce.start, &nonce.end_inclusive)
                                 .context(InvalidPoolMessage)?;
-                            let pre_hash = decode_hash(&template.pre_hash)
-                                .context("invalid pre-hash").context(InvalidPoolMessage)?;
+                            let block = BlockTemplate {
+                                height: block_height,
+                                parent: decode_hash(&template.best_hash)
+                                    .context("invalid best hash").context(InvalidPoolMessage)?,
+                                pre_hash: decode_hash(&template.pre_hash)
+                                    .context("invalid pre-hash").context(InvalidPoolMessage)?,
+                                target: decode_hash(&template.target)
+                                    .context("invalid network target").context(InvalidPoolMessage)?,
+                                not_before: template.not_before,
+                            };
                             let share_target = decode_hash(&share_target)
                                 .context("invalid share target").context(InvalidPoolMessage)?;
                             let nonce_count = u128::from(*range.end()) - u128::from(*range.start()) + 1;
-                            #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
-                            if matches!(backend, Backend::Amd { .. }) {
-                                let target = decode_hash(&template.target)
-                                    .context("invalid network target").context(InvalidPoolMessage)?;
-                                // A difficulty replacement can keep the same block template.
-                                // The pool still accepts a block solution under the old job ID.
-                                if amd_template == Some((pre_hash, target))
-                                    && let Some(job) = active.as_mut()
-                                    && let Some(nonce) = job.final_candidate(&pre_hash, &target).await
-                                {
-                                    progress.found_share();
-                                    send_worker_message(&mut socket, WorkerMessage::SubmitShare {
-                                        job_id: job.id, nonce: nonce.to_string(),
-                                    }).await?;
-                                }
-                                amd_template = Some((pre_hash, target));
+                            // On a difficulty change the pool can still accept a block
+                            // from the previous range, under its original job ID.
+                            if let Some(job) = active.as_mut()
+                                && let Some(nonce) = job.final_candidate(&block).await
+                            {
+                                progress.found_share();
+                                send_worker_message(&mut socket, WorkerMessage::SubmitShare {
+                                    job_id: job.id, nonce: nonce.to_string(),
+                                }).await?;
                             }
                             if let Some(stats) = finish_active_job(&mut active, progress).await? {
                                 send_worker_message(&mut socket, stats).await?;
                             }
                             active = Some(MiningJob::start(
-                                job_id, pre_hash, share_target, range, backend, received_at,
+                                job_id, block, share_target, range, backend, received_at,
                                 requested_at.take().map(|t| received_at.saturating_duration_since(t)).unwrap_or_default(),
                             ));
                             progress.start(job_id, block_height, nonce_count);
@@ -761,6 +760,8 @@ mod tests {
 
     #[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
     async fn gpu_shares_and_next_range_reach_the_pool(backend: Backend) {
+        mining::replacement_tests::check_in_flight_solution(&backend).await;
+        mining::replacement_tests::check_queued_solution(&backend).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let uri = format!("ws://{}/v1/work", listener.local_addr().unwrap()).parse().unwrap();
         let first = u64::MAX - 7;

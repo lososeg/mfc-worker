@@ -16,6 +16,69 @@ use tokio::{
 
 const BATCH_SIZE: usize = 4096;
 
+// Share difficulty and the assigned nonce range can change without changing
+// the block. Keep the identity on the job so it cannot survive a disconnect.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct BlockTemplate {
+    pub height: u32,
+    pub parent: Hash,
+    pub pre_hash: Hash,
+    pub target: Hash,
+    pub not_before: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct ShareSender {
+    tx: mpsc::Sender<u64>,
+    stopped: Arc<AtomicBool>,
+    network_target: Hash,
+}
+
+impl ShareSender {
+    pub(crate) fn channel(capacity: usize, network_target: Hash) -> (Self, mpsc::Receiver<u64>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (Self { tx, stopped: Arc::default(), network_target }, rx)
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    fn submit(&self, nonce: u64, hash: &Hash) -> bool {
+        // Once new launches stop, keep only network solutions from the
+        // in-flight batch. A hard cancellation also closes the receiver.
+        if self.stopped() && hash > &self.network_target {
+            return !self.tx.is_closed();
+        }
+        self.tx.blocking_send(nonce).is_ok()
+    }
+
+    #[cfg(any(test, feature = "amd-opencl", feature = "nvidia-cuda", feature = "metal-gpu"))]
+    pub(crate) fn submit_gpu_batch(
+        &self,
+        pre_hash: &Hash,
+        share_target: &Hash,
+        first: u64,
+        count: usize,
+        offsets: &[u32],
+    ) -> anyhow::Result<bool> {
+        for &offset in offsets {
+            if self.tx.is_closed() {
+                return Ok(false);
+            }
+            anyhow::ensure!((offset as usize) < count, "GPU returned a nonce outside the batch");
+            let nonce = first + u64::from(offset);
+            let hash = hash_nonce(pre_hash, nonce);
+            anyhow::ensure!(hash <= *share_target, "GPU share for nonce {nonce} failed CPU verification");
+            if !self.submit(nonce, &hash) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 pub(crate) enum Backend {
     Cpu { threads: NonZeroUsize, completed: Arc<AtomicU64> },
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
@@ -38,6 +101,7 @@ pub(crate) enum Backend {
 pub struct MiningJob {
     pub id: u64,
     pub shares: mpsc::Receiver<u64>,
+    block: BlockTemplate,
     stopped: Arc<AtomicBool>,
     started_at: Instant,
     lanes: Vec<JoinHandle<anyhow::Result<u64>>>,
@@ -63,15 +127,16 @@ impl Measurements {
 impl MiningJob {
     pub fn start(
         id: u64,
-        pre_hash: Hash,
+        block: BlockTemplate,
         share_target: Hash,
         range: RangeInclusive<u64>,
         backend: &Backend,
         started_at: Instant,
         _range_wait: Duration,
     ) -> Self {
-        let (send, shares) = mpsc::channel(64);
-        let stopped = Arc::new(AtomicBool::new(false));
+        let pre_hash = block.pre_hash;
+        let (send, shares) = ShareSender::channel(64, block.target);
+        let stopped = send.stopped.clone();
         let mut lanes = Vec::new();
         #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
         let mut amd_wait = None;
@@ -85,21 +150,19 @@ impl MiningJob {
                         break;
                     };
                     let send = send.clone();
-                    let stopped = stopped.clone();
                     let completed = completed.clone();
                     lanes.push(tokio::task::spawn_blocking(move || {
-                        Ok(search(&pre_hash, &share_target, start..=end, stride, &stopped, &completed, &send))
+                        Ok(search(&pre_hash, &share_target, start..=end, stride, &completed, &send))
                     }));
                 }
             }
             #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
             Backend::Metal { gpu, completed } => {
                 let gpu = gpu.clone();
-                let stopped = stopped.clone();
                 let completed = completed.clone();
                 lanes.push(tokio::task::spawn_blocking(move || {
                     let mut gpu = gpu.lock().map_err(|_| anyhow::anyhow!("Metal GPU miner lock is poisoned"))?;
-                    gpu.search(&pre_hash, &share_target, range, &stopped, &completed, &send)
+                    gpu.search(&pre_hash, &share_target, range, &completed, &send)
                 }));
             }
             #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
@@ -107,20 +170,19 @@ impl MiningJob {
                 let pause = Arc::new(crate::amd::Pause::default());
                 amd_wait = Some(pause.clone());
                 let gpu = gpu.clone();
-                let stopped = stopped.clone();
                 let completed = completed.clone();
                 lanes.push(tokio::task::spawn_blocking(move || {
                     let mut gpu = gpu.lock().map_err(|_| anyhow::anyhow!("AMD GPU miner lock is poisoned"))?;
                     gpu.job_received(id, started_at, _range_wait, pause);
-                    gpu.search(&pre_hash, &share_target, range, &stopped, &completed, &send)
+                    gpu.search(&pre_hash, &share_target, range, &completed, &send)
                 }));
             }
             #[cfg(all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux")))]
             Backend::Nvidia { gpu, completed } => {
-                let (gpu, completed, stopped) = (gpu.clone(), completed.clone(), stopped.clone());
+                let (gpu, completed) = (gpu.clone(), completed.clone());
                 lanes.push(tokio::task::spawn_blocking(move || {
                     let mut gpu = gpu.lock().map_err(|_| anyhow::anyhow!("NVIDIA GPU miner lock is poisoned"))?;
-                    gpu.search(&pre_hash, &share_target, range, &stopped, &completed, &send)
+                    gpu.search(&pre_hash, &share_target, range, &completed, &send)
                 }));
             }
         }
@@ -128,6 +190,7 @@ impl MiningJob {
         Self {
             id,
             shares,
+            block,
             stopped,
             started_at,
             lanes,
@@ -136,13 +199,16 @@ impl MiningJob {
         }
     }
 
-    /// Stop new launches while keeping the bounded receiver open for any
-    /// pending results of the last AMD dispatch on this same template.
-    #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
-    pub(crate) async fn final_candidate(&mut self, pre_hash: &Hash, target: &Hash) -> Option<u64> {
+    /// Drain before joining the lanes: a producer can be blocked on a full
+    /// queue, and its last batch may still contain a block solution.
+    pub(crate) async fn final_candidate(&mut self, next: &BlockTemplate) -> Option<u64> {
+        if self.block != *next {
+            return None;
+        }
         self.cancel_dispatches();
         while let Some(nonce) = self.shares.recv().await {
-            if hash_nonce(pre_hash, nonce) <= *target {
+            if hash_nonce(&self.block.pre_hash, nonce) <= self.block.target {
+                self.shares.close();
                 return Some(nonce);
             }
         }
@@ -187,18 +253,17 @@ fn search(
     target: &Hash,
     range: RangeInclusive<u64>,
     stride: u64,
-    stopped: &AtomicBool,
     completed: &AtomicU64,
-    send: &mpsc::Sender<u64>,
+    send: &ShareSender,
 ) -> u64 {
     let mut nonce = *range.start();
     let mut hashes = 0_u64;
     let mut reported = 0;
-    'search: while !stopped.load(Ordering::Relaxed) {
+    'search: while !send.stopped() {
         for _ in 0..BATCH_SIZE {
             let hash = hash_nonce(pre_hash, nonce);
             hashes = hashes.saturating_add(1);
-            if hash <= *target && send.blocking_send(nonce).is_err() {
+            if hash <= *target && !send.submit(nonce, &hash) {
                 break 'search;
             }
             let Some(next) = nonce.checked_add(stride).filter(|next| next <= range.end()) else {
@@ -214,43 +279,18 @@ fn search(
 }
 
 #[cfg(test)]
+pub(crate) mod replacement_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
-    #[tokio::test]
-    async fn same_template_replacement_drains_last_batch_for_a_network_solution() {
-        let pre = [42; 32];
-        let (tx, shares) = mpsc::channel(1);
-        let stopped = Arc::new(AtomicBool::new(false));
-        let signal = stopped.clone();
-        let mut nonces = [10, 11];
-        nonces.sort_by_key(|&n| hash_nonce(&pre, n));
-        let [block, ordinary] = nonces;
-        let lane = tokio::spawn(async move {
-            // Deliver one in-flight result after the worker has requested cancellation.
-            while !signal.load(Ordering::Relaxed) {
-                tokio::task::yield_now().await;
-            }
-            tx.send(ordinary).await.unwrap();
-            tx.send(block).await.unwrap();
-            Ok(2)
-        });
-        let mut job = MiningJob {
-            id: 1, shares, stopped, started_at: Instant::now(), lanes: vec![lane], amd_wait: None,
-        };
-        let result = tokio::time::timeout(Duration::from_secs(2),
-            job.final_candidate(&pre, &hash_nonce(&pre, block))).await.unwrap();
-        assert_eq!(result, Some(block));
-        assert_eq!(job.finish().await.unwrap().hashes, 2);
-    }
 
     #[tokio::test]
     async fn lanes_cover_the_inclusive_range_once_even_at_u64_max() {
         let first = u64::MAX - 8;
         let mut job = MiningJob::start(
             0,
-            [0; 32],
+            BlockTemplate::default(),
             [u8::MAX; 32],
             first..=u64::MAX,
             &Backend::Cpu { threads: NonZeroUsize::new(3).unwrap(), completed: Arc::default() },
@@ -271,7 +311,7 @@ mod tests {
         let completed = Arc::new(AtomicU64::new(5));
         let mut job = MiningJob::start(
             0,
-            [0; 32],
+            BlockTemplate::default(),
             [0; 32],
             0..=9,
             &Backend::Cpu { threads: NonZeroUsize::new(3).unwrap(), completed: completed.clone() },

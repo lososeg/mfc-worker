@@ -188,6 +188,26 @@ python tools/check_worker_pow.py PATH_TO_ANDROID_WORKER --adb DEVICE_SERIAL
 
 Use an executable for the host OS and architecture, or an executable matching the Android device's ABI with `--adb`. The ADB mode uses `adb reverse` to reach the loopback server. Use `--device 1` to select GPU 1.
 
+`tools/check_worker_replacement.py` checks a difficulty change while the worker is submitting results. It uses a local pool and a 128-nonce range with one known block solution. The worker must submit the solution once under the old job ID before reporting the old job's statistics. The test checks the next range separately. It repeats inconclusive attempts and fails if it cannot confirm enough replacements. Use `--rounds N` to change the default of three confirmed replacements.
+
+```text
+python tools/check_worker_replacement.py PATH_TO_CPU_WORKER --threads 1
+python tools/check_worker_replacement.py PATH_TO_CPU_WORKER --threads 4
+python tools/check_worker_replacement.py PATH_TO_AMD_WORKER --backend amd --gpu-batch auto
+python tools/check_worker_replacement.py PATH_TO_NVIDIA_WORKER --backend nvidia
+python3 tools/check_worker_replacement.py PATH_TO_METAL_WORKER --backend metal
+```
+
+The single-thread CPU test also checks cancellation by a different template and by `idle`. Timings run from the local server sending the replacement to receiving the old `job_stats` and then to completion of the new 17-nonce range.
+
+On a machine with the matching GPU, run the hardware test for that backend. It forces a replacement after the GPU command is issued and before the host reads the results. It also checks a full result queue.
+
+```text
+cargo test --release --features amd-opencl --lib amd_shares_and_next_range_reach_the_pool -- --ignored
+cargo test --release --features nvidia-cuda --lib nvidia_shares_and_next_range_reach_the_pool -- --ignored
+cargo test --release --features metal-gpu --lib metal_shares_and_next_range_reach_the_pool -- --ignored
+```
+
 `python -B tools/check_amd_opencl.py --worker-fixtures` runs the same cases directly on the optimized AMD kernel in the checkout. It requires no worker executable.
 
 <a name="nvidia-gpu-&#1085;&#1072;-windows-x64-&#1080;-linux-x64"></a>
@@ -249,5 +269,6 @@ The `protocol/` directory contains the `mfc-pool-protocol` Cargo package with me
 - The `/v1/work` connection requires the `mfc-work-v2` WebSocket subprotocol and sends `X-Worker-Name` and `X-Payout-Address` headers. The session uses that address for all shares.
 - A `job` message includes `jobId`, a template with `preHash` and the network `target`, the share threshold `shareTarget`, the block height `blockHeight`, and an inclusive `nonce` range. The range boundaries are decimal strings. Each `jobId` identifies one assignment, including a new range for the same block.
 - The worker computes `SHA-256(preHash || nonce_le64)`. If the hash is at or below `shareTarget`, the worker sends `submit_share` with `jobId` and `nonce` as a decimal string. The server returns `share_result`.
+- When the pool changes share difficulty on the same block template, the worker stops starting new batches and checks queued and in-flight results for a pending block solution. It submits the first such solution under the old `jobId` before `job_stats` and discards remaining ordinary shares. A different template, `idle` or a disconnect cancels the old job without forwarding pending results.
 - An `idle` message cancels the active job. After exhausting its range, the worker sends `next_range` with the current `jobId`.
 - When the worker exhausts its range or the pool replaces or cancels the job, it sends `job_stats` with `jobId`, the number of hashes computed (`hashes`), and elapsed time (`elapsedMs`). The pool uses these measurements to size later nonce ranges.

@@ -1,6 +1,6 @@
 use std::{
     ops::RangeInclusive,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -10,7 +10,7 @@ use metal::{
 };
 use mfc_pool_protocol::pow::{Hash, hash_nonce};
 use objc::rc::autoreleasepool;
-use tokio::sync::mpsc;
+use crate::mining::ShareSender;
 
 const BATCH_SIZE: usize = 1 << 17;
 
@@ -39,6 +39,8 @@ pub(crate) fn list_devices() -> Result<()> {
 }
 
 pub(crate) struct GpuMiner {
+    #[cfg(test)]
+    pub(crate) after_dispatch: Option<Box<dyn FnOnce() + Send>>,
     name: String,
     queue: CommandQueue,
     pipeline: ComputePipelineState,
@@ -64,6 +66,8 @@ impl GpuMiner {
                 .map_err(|e| anyhow!("cannot create Metal pipeline: {e}"))?;
             let shared = MTLResourceOptions::StorageModeShared;
             Ok(Self {
+                #[cfg(test)]
+                after_dispatch: None,
                 name: gpu.name.clone(),
                 queue: device.new_command_queue(),
                 pipeline,
@@ -100,6 +104,10 @@ impl GpuMiner {
             );
             encoder.end_encoding();
             command.commit();
+            #[cfg(test)]
+            if let Some(notify) = self.after_dispatch.take() {
+                notify();
+            }
             command.wait_until_completed();
             ensure!(command.status() == MTLCommandBufferStatus::Completed, "Metal dispatch failed");
             Ok::<_, anyhow::Error>(())
@@ -116,29 +124,20 @@ impl GpuMiner {
         pre_hash: &Hash,
         target: &Hash,
         range: RangeInclusive<u64>,
-        stopped: &AtomicBool,
         completed: &AtomicU64,
-        send: &mpsc::Sender<u64>,
+        send: &ShareSender,
     ) -> Result<u64> {
         self.set_work(pre_hash, target);
         let mut first = *range.start();
         let end = *range.end();
         let mut hashes = 0_u64;
-        while !stopped.load(Ordering::Relaxed) {
+        while !send.stopped() {
             let count = ((end - first).min((BATCH_SIZE - 1) as u64) + 1) as usize;
             let results = self.batch(first, count).context("Metal SHA-256 dispatch failed")?;
             hashes = hashes.saturating_add(count as u64);
             completed.fetch_add(count as u64, Ordering::Relaxed);
-            for &offset in results {
-                if stopped.load(Ordering::Relaxed) {
-                    return Ok(hashes);
-                }
-                ensure!((offset as usize) < count, "Metal kernel returned a nonce outside the batch");
-                let nonce = first + u64::from(offset);
-                ensure!(hash_nonce(pre_hash, nonce) <= *target, "Metal kernel returned a hash above the target");
-                if send.blocking_send(nonce).is_err() {
-                    return Ok(hashes);
-                }
+            if !send.submit_gpu_batch(pre_hash, target, first, count, results)? {
+                return Ok(hashes);
             }
             let Some(next) = first.checked_add(count as u64).filter(|next| *next <= end) else {
                 break;

@@ -1,7 +1,7 @@
 use std::{
     ops::RangeInclusive,
     ptr::{null, null_mut},
-    sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}},
+    sync::{Arc, atomic::{AtomicU64, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -25,7 +25,7 @@ mod speed;
 pub(crate) use control::Pause;
 #[cfg(windows)]
 pub(crate) use control::thermal::State as ThermalState;
-use crate::args::AmdLimits;
+use crate::{args::AmdLimits, mining::ShareSender};
 pub(crate) mod tuning;
 pub(crate) use speed::speed_test;
 use tuning::{Decision, Tuner, MIN_BATCH, MAX_BATCH, DEFAULT_LIMIT};
@@ -142,6 +142,8 @@ pub(crate) fn inventory() -> Result<Vec<GpuDevice>> {
 }
 
 pub(crate) struct GpuMiner {
+    #[cfg(test)]
+    pub(crate) after_dispatch: Option<Box<dyn FnOnce() + Send>>,
     name: String,
     index: usize,
     history: Option<mpsc::Sender<String>>,
@@ -206,6 +208,8 @@ impl GpuMiner {
             (job, found, offsets)
         };
         let miner = Self {
+            #[cfg(test)]
+            after_dispatch: None,
             name, kernel, queue, job, found, offsets, results: Vec::new(),
             context, tuner, capacity, peak_capacity: capacity, index: gpu.index, history: gpu.history.clone(), blocking_reset,
             trace: std::env::var_os("MFC_AMD_TIMINGS").as_deref() == Some("1".as_ref()),
@@ -339,6 +343,10 @@ impl GpuMiner {
             self.kernel.set_arg(1, &first)?;
             let timing = self.pending_job.map(|(id, at, wait)| (id, at.elapsed(), wait));
             self.queue.enqueue_nd_range_kernel(self.kernel.get(), 1, null(), &count, null(), &[])?;
+            #[cfg(test)]
+            if let Some(notify) = self.after_dispatch.take() {
+                notify();
+            }
             if let Some((id, switch, wait)) = timing {
                 self.pending_job = None;
                 eprintln!("AMD_TIMING job={id} switch_us={} wait_us={}", switch.as_micros(), wait.as_micros());
@@ -408,30 +416,19 @@ impl GpuMiner {
         pre_hash: &Hash,
         target: &Hash,
         range: RangeInclusive<u64>,
-        stopped: &AtomicBool,
         completed: &AtomicU64,
-        send: &mpsc::Sender<u64>,
+        send: &ShareSender,
     ) -> Result<u64> {
         self.set_work(pre_hash, target).context("cannot transfer the job to the AMD GPU")?;
         let mut first = *range.start();
         let end = *range.end();
         let mut hashes = 0_u64;
-        while !stopped.load(Ordering::Relaxed) && self.ready_to_launch(None) && !stopped.load(Ordering::Relaxed) {
+        while !send.stopped() && self.ready_to_launch(None) && !send.stopped() {
             let (count, _) = self.cycle(first, end).context("AMD SHA-256 dispatch failed")?;
             hashes = hashes.saturating_add(count as u64);
             completed.fetch_add(count as u64, Ordering::Relaxed);
-            for &offset in &self.results {
-                // On a same-template replacement the receiver stays open to
-                // drain a possible block from this last, already completed batch.
-                if send.is_closed() {
-                    return Ok(hashes);
-                }
-                ensure!((offset as usize) < count, "AMD kernel returned a nonce outside the batch");
-                let nonce = first + u64::from(offset);
-                ensure!(hash_nonce(pre_hash, nonce) <= *target, "AMD kernel returned a hash above the target");
-                if send.blocking_send(nonce).is_err() {
-                    return Ok(hashes);
-                }
+            if !send.submit_gpu_batch(pre_hash, target, first, count, &self.results)? {
+                return Ok(hashes);
             }
             let Some(next) = first.checked_add(count as u64).filter(|next| *next <= end) else {
                 break;
@@ -502,7 +499,7 @@ mod tests {
             for blocking in [false, true] {
                 let mut gpu = GpuMiner::configured(&device, DEFAULT_LIMIT, blocking)?;
                 let completed = AtomicU64::new(0);
-                let (tx, mut rx) = mpsc::channel(expected.len() + 1);
+                let (tx, mut rx) = ShareSender::channel(expected.len() + 1, target);
                 let result = std::thread::scope(|scope| {
                     let reader = scope.spawn(move || {
                         let mut actual = Vec::new();
@@ -510,7 +507,7 @@ mod tests {
                         actual.sort_unstable();
                         actual
                     });
-                    let count = gpu.search(&pre, &target, first..=u64::MAX, &AtomicBool::new(false), &completed, &tx);
+                    let count = gpu.search(&pre, &target, first..=u64::MAX, &completed, &tx);
                     drop(tx);
                     (count, reader.join().unwrap())
                 });
@@ -594,7 +591,8 @@ mod tests {
             completed: completed.clone(),
         };
         temps.send_replace(sample(90.));
-        let job = |id, start| MiningJob::start(id, [42;32], [255;32], start..=start+16,
+        let block = crate::mining::BlockTemplate { pre_hash: [42; 32], ..Default::default() };
+        let job = |id, start| MiningJob::start(id, block, [255;32], start..=start+16,
             &backend, Instant::now(), Duration::ZERO);
         let first = job(1, 0);
         timeout(Duration::from_secs(2),status.changed()).await??;

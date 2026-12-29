@@ -2,7 +2,7 @@ use std::{
     ops::RangeInclusive,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -14,7 +14,7 @@ use cudarc::{
     nvrtc::Ptx,
 };
 use mfc_pool_protocol::pow::{Hash, hash_nonce};
-use tokio::sync::mpsc;
+use crate::mining::ShareSender;
 
 const BATCH_SIZE: u32 = 1 << 20;
 const THREADS: u32 = 128;
@@ -92,6 +92,8 @@ pub(crate) fn list_devices() -> Result<()> {
 }
 
 pub(crate) struct GpuMiner {
+    #[cfg(test)]
+    pub(crate) after_dispatch: Option<Box<dyn FnOnce() + Send>>,
     stream: Arc<CudaStream>,
     function: CudaFunction,
     job: CudaSlice<u32>,
@@ -110,6 +112,8 @@ impl GpuMiner {
             .context("could not load embedded CUDA kernel; check NVIDIA driver compatibility")?;
         let stream = ctx.default_stream();
         Ok(Self {
+            #[cfg(test)]
+            after_dispatch: None,
             function: module.load_function("mineShares")?,
             job: stream.alloc_zeros(16)?,
             found: stream.alloc_zeros(1)?,
@@ -150,6 +154,10 @@ impl GpuMiner {
                 .arg(&mut self.offsets)
                 .launch(launch)?;
         }
+        #[cfg(test)]
+        if let Some(notify) = self.after_dispatch.take() {
+            notify();
+        }
         let mut found = [0_u32];
         self.stream.memcpy_dtoh(&self.found, &mut found)?;
         self.stream.synchronize()?;
@@ -173,30 +181,19 @@ impl GpuMiner {
         pre_hash: &Hash,
         target: &Hash,
         range: RangeInclusive<u64>,
-        stopped: &AtomicBool,
         completed: &AtomicU64,
-        shares: &mpsc::Sender<u64>,
+        shares: &ShareSender,
     ) -> Result<u64> {
         let (mut first, end) = range.into_inner();
         let mut hashes = 0_u64;
         self.set_job(pre_hash, target)?;
-        while first <= end && !stopped.load(Ordering::Relaxed) {
+        while first <= end && !shares.stopped() {
             let count = (end - first).min(u64::from(BATCH_SIZE - 1)) as u32 + 1;
             let offsets = self.batch(first, count)?;
             hashes = hashes.saturating_add(u64::from(count));
             completed.fetch_add(u64::from(count), Ordering::Relaxed);
-            for &offset in offsets {
-                let nonce = first + u64::from(offset);
-                if stopped.load(Ordering::Relaxed) {
-                    return Ok(hashes);
-                }
-                ensure!(
-                    hash_nonce(pre_hash, nonce) <= *target,
-                    "CUDA share for nonce {nonce} failed CPU verification"
-                );
-                if shares.blocking_send(nonce).is_err() {
-                    return Ok(hashes);
-                }
+            if !shares.submit_gpu_batch(pre_hash, target, first, count as usize, offsets)? {
+                return Ok(hashes);
             }
             let Some(next) = first.checked_add(u64::from(count)) else {
                 break;
