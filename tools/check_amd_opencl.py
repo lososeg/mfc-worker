@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-BATCH_SIZE = 1 << 17  # Same launch size as src/amd.rs.
+BATCH_SIZE = 1 << 17  # Keep CPU reference checks fast even on a slow host.
+JOB_WORDS = 24  # preHash, target, SHA-256 state after processing preHash
 RUN_SECONDS = 60
 KERNEL_PATH = Path(__file__).resolve().parents[1] / "src" / "sha256.cl"
 P, U32, I32, SIZE, U64, STR = (
@@ -34,6 +35,27 @@ BOUNDARIES = {
 def check(status):
     if status:
         raise RuntimeError(f"OpenCL call failed ({status})")
+
+
+def prefix_state(words):
+    """Prepare the OpenCL input independently of Rust. hashlib checks the final hashes."""
+    mask = 0xffffffff
+
+    def rotate(x, n):
+        return (x >> n) | ((x << (32 - n)) & mask)
+
+    state = (0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+             0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19)
+    constants = (0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
+                 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5)
+    for word, k in zip(words, constants):
+        a, b, c, d, e, f, g, h = state
+        s1 = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)
+        s0 = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)
+        t1 = h + s1 + ((e & f) ^ (~e & g)) + k + word
+        t2 = s0 + ((a & b) ^ (a & c) ^ (b & c))
+        state = ((t1 + t2) & mask, a, b, c, (d + t1) & mask, e, f, g)
+    return state
 
 
 class OpenCL:
@@ -76,7 +98,7 @@ class OpenCL:
         buffer = self.bind("clCreateBuffer", P, P, U64, SIZE, P, P)
         self.context = self.create(context, None, 1, self.device, None, None)
         self.queue = self.create(queue, self.context, device, 0)
-        self.job = self.create(buffer, self.context, 4, 16 * 4, None)  # CL_MEM_READ_ONLY
+        self.job = self.create(buffer, self.context, 4, JOB_WORDS * 4, None)  # CL_MEM_READ_ONLY
         self.found = self.create(buffer, self.context, 1, 4, None)  # CL_MEM_READ_WRITE
         self.offsets = self.create(buffer, self.context, 2, BATCH_SIZE * 4, None)  # CL_MEM_WRITE_ONLY
         self.results = (U32 * BATCH_SIZE)()
@@ -120,7 +142,8 @@ class OpenCL:
         return kernel
 
     def set_work(self, pre_hash, target):
-        words = (U32 * 16)(*struct.unpack(">16I", pre_hash + target.to_bytes(32, "big")))
+        inputs = struct.unpack(">16I", pre_hash + target.to_bytes(32, "big"))
+        words = (U32 * JOB_WORDS)(*inputs, *prefix_state(inputs[:8]))
         check(self.write(self.queue, self.job, 1, 0, c.sizeof(words), words, 0, None, None))
 
     def search(self, kernel, first, count):

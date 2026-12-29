@@ -66,9 +66,10 @@ __kernel void search_nonces(__constant const uint *job, ulong first_nonce,
     for (uint i = 11; i < 15; ++i) words[i] = 0;
     words[15] = 320u;
 
-    uint a = 0x6a09e667, b = 0xbb67ae85, c = 0x3c6ef372, d = 0xa54ff53a;
-    uint e = 0x510e527f, f = 0x9b05688c, g = 0x1f83d9ab, h = 0x5be0cd19;
-    for (uint i = 0; i < 62; ++i) {
+    // The host ran rounds 0..7 once for this job. W[0..7] still feed the schedule.
+    uint a = job[16], b = job[17], c = job[18], d = job[19];
+    uint e = job[20], f = job[21], g = job[22], h = job[23];
+    for (uint i = 8; i < 62; ++i) {
         const uint index = i & 15u;
         if (i >= 16) {
             words[index] = schedule_word(words[(i + 1) & 15u], words[(i + 14) & 15u],

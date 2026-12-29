@@ -193,7 +193,9 @@ The card reached 87 °C during the continuous test series. Raising the selection
 
 ### Check AMD results against the CPU
 
-Run `cargo test --release --features amd-opencl --lib -- --ignored --test-threads=1` on an AMD machine to include the large-batch and partial-range tests. Run `python tools/check_amd_switch.py target/release/mfc-worker-amd.exe` on Windows to exercise job replacements, idle, reconnects and range exhaustion on a loopback server. On Linux use `python3` and omit `.exe`. The script enables `MFC_AMD_TIMINGS=1` for the test process to measure the time from receiving a job to calling OpenCL for its first dispatch. It measures the wait for a new range separately.
+The AMD worker computes the first eight SHA-256 rounds once per job on the CPU. The GPU resumes from that state for every nonce and checks all 256 target bits. The worker verifies returned nonces on the CPU.
+
+Run `cargo test --release --features amd-opencl --lib -- --ignored --test-threads=1` on an AMD machine to check changes to each byte of `preHash`, target-only updates, large batches and partial ranges. Run `python tools/check_amd_switch.py target/release/mfc-worker-amd.exe` on Windows to exercise job replacements, idle, reconnects and range exhaustion on a loopback server. On Linux use `python3` and omit `.exe`. The script enables `MFC_AMD_TIMINGS=1` for the test process to measure the time from receiving a job to calling OpenCL for its first dispatch. It measures the wait for a new range separately.
 
 From the repository root, run `python tools/check_amd_opencl.py` on Windows or `python3 tools/check_amd_opencl.py` on Linux to compare the OpenCL kernel against CPU SHA-256 for 60 seconds. The test requires Python 3 and an AMD OpenCL driver. Use `--gpu-index 1` to select the second AMD GPU. It runs locally and reports missed valid shares and false matches for fixed thresholds and constructed boundary cases. The boundary results include both compiler modes. An exit code of `1` flags a discrepancy.
 

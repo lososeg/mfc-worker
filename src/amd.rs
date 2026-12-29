@@ -20,6 +20,7 @@ use opencl3::{
 };
 use tokio::sync::mpsc;
 
+mod job;
 mod speed;
 use crate::control::{self, Pause};
 #[cfg(windows)]
@@ -200,7 +201,7 @@ impl GpuMiner {
         let kernel = Kernel::create(&program, "search_nonces").context("cannot create the AMD SHA-256 kernel")?;
         // No host pointer is supplied. All buffers and the kernel belong to this context.
         let (job, found, offsets) = unsafe {
-            let job = Buffer::create(&context, CL_MEM_READ_ONLY, 16, null_mut())?;
+            let job = Buffer::create(&context, CL_MEM_READ_ONLY, job::WORD_COUNT, null_mut())?;
             let found = Buffer::create(&context, CL_MEM_READ_WRITE, 1, null_mut())?;
             let offsets = Buffer::create(&context, CL_MEM_WRITE_ONLY, capacity, null_mut())?;
             kernel.set_arg(0, &job.get())?;
@@ -318,10 +319,7 @@ impl GpuMiner {
     }
 
     fn set_work(&mut self, pre_hash: &Hash, target: &Hash) -> Result<()> {
-        let mut words = [0_u32; 16];
-        for (word, bytes) in words.iter_mut().zip(pre_hash.chunks_exact(4).chain(target.chunks_exact(4))) {
-            *word = u32::from_be_bytes(bytes.try_into().expect("four-byte SHA-256 word"));
-        }
+        let words = job::words(pre_hash, target);
         // The slice covers the whole device buffer and the transfer is blocking.
         unsafe { self.queue.enqueue_write_buffer(&mut self.job, CL_BLOCKING, 0, &words, &[])? };
         Ok(())
@@ -446,13 +444,14 @@ pub(crate) fn self_test() -> Result<()> {
     let mut sparse = [u8::MAX; 32];
     sparse[0] = 0;
     let boundary = 0x0102_0304_0506_0708;
+    // Change the prefix without changing the target, then return to the first job.
     let cases = [
-        (0, MIN_BATCH, sparse),
-        (u64::from(u32::MAX) - 511, 1_031, sparse),
-        (u64::MAX - 129, 130, [u8::MAX; 32]),
-        (boundary, 1, hash_nonce(&pre_hash, boundary)),
+        (pre_hash, 0, MIN_BATCH, sparse),
+        ([0; 32], u64::from(u32::MAX) - 511, 1_031, sparse),
+        ([255; 32], u64::MAX - 129, 130, [u8::MAX; 32]),
+        (pre_hash, boundary, 1, hash_nonce(&pre_hash, boundary)),
     ];
-    for (first, count, target) in cases {
+    for (pre_hash, first, count, target) in cases {
         gpu.set_work(&pre_hash, &target)?;
         gpu.batch(first, count)?;
         let mut found = gpu.results.clone();
@@ -462,7 +461,7 @@ pub(crate) fn self_test() -> Result<()> {
             .collect();
         ensure!(found == expected, "AMD SHA-256 did not match CPU results at nonce {first}");
     }
-    let hashes: usize = cases.iter().map(|(_, count, _)| count).sum();
+    let hashes: usize = cases.iter().map(|(_, _, count, _)| count).sum();
     println!("{}: OpenCL and CPU results match for {hashes} nonces", gpu.name());
     Ok(())
 }
@@ -470,6 +469,33 @@ pub(crate) fn self_test() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a local AMD GPU with OpenCL"]
+    fn replacing_any_prefix_byte_or_only_the_target_matches_cpu() -> Result<()> {
+        let mut gpu = GpuMiner::new(0)?;
+        let original = core::array::from_fn(|i| i as u8);
+        let first = (1_u64 << 32) - 128;
+        let fixed = [0x5a; 32];
+        for i in 0..32 {
+            let mut changed = original;
+            changed[i] ^= 0xff;
+            for (prefix, target) in [
+                (original, fixed),
+                (changed, fixed),
+                (changed, hash_nonce(&changed, first + i as u64)),
+            ] {
+                gpu.set_work(&prefix, &target)?;
+                gpu.batch(first, 257)?;
+                gpu.results.sort_unstable();
+                let expected: Vec<u32> = (0..257)
+                    .filter(|&n| hash_nonce(&prefix, first + u64::from(n)) <= target)
+                    .collect();
+                assert_eq!(gpu.results, expected, "preHash byte {i}, target {target:?}");
+            }
+        }
+        Ok(())
+    }
 
     #[cfg(windows)]
     #[test]
