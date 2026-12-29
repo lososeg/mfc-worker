@@ -28,7 +28,7 @@ Replace `YOUR_PUBLIC_MFCHAIN_ADDRESS` with your public payout address. Replace `
 
 Use `-device 0,1` or `-device all` to run several GPUs in one process. Each selected GPU connects separately with the same wallet. The Linux GPU panel shows per-card status, hash rates, and share counts. Press Ctrl+C to stop a worker.
 
-AMD mining and `-speed-test` use a fixed batch of `8388608` nonces per OpenCL launch by default. To set another fixed size on every selected AMD card, pass `-gpu-batch N` with a power of two from `131072` to `1073741824`. Pass `-gpu-batch auto` to tune each card independently. Auto mode selects the smallest batch reaching 98% of the best rate among batches with a p95 cycle time of 8 ms or less. Batch size is independent of the load and temperature settings.
+AMD mining and `-speed-test` use a fixed batch of `8388608` nonces per OpenCL launch by default. To set another fixed size on every selected AMD card, pass `-gpu-batch N` with a power of two from `131072` to `1073741824`. Pass `-gpu-batch auto` to tune each card independently. Auto mode selects the smallest batch reaching at least 98% of the best rate among batches with a p95 cycle time of 10 ms or less. Batch size is independent of the load and temperature settings.
 
 Use `-gpu-load N` for AMD mining or the local speed test to set the target percentage of time spent on OpenCL batches (1 to 100, default 100). Each GPU waits independently. The worker can interrupt these waits when work changes. The Linux worker accepts `-max-temp 40` through `-max-temp 90` (default 85) and `-max-temp off`. It currently has no temperature source. With a numeric or default limit it runs at the requested duty and shows a warning under each affected GPU in the bottom panel. The standalone speed test prints the warning once per card. Use `-max-temp off` to suppress the warning.
 
@@ -36,10 +36,10 @@ To measure AMD speed locally without a wallet or pool, choose the fixed default,
 
 ```sh
 ./mfc-worker-amd -speed-test -device 0
-./mfc-worker-amd -speed-test -device 0 -gpu-batch auto -batch-limit-ms 8
+./mfc-worker-amd -speed-test -device 0 -gpu-batch auto -batch-limit-ms 10
 ./mfc-worker-amd -speed-test -device 0 -gpu-batch 131072 -blocking-reset
 ```
 
-Only `-speed-test` accepts `-seconds N` (1 to 3600, default 60), `-blocking-reset` and `-batch-limit-ms N` (1 to 1000, default 8). To use `-batch-limit-ms`, include `-gpu-batch auto` explicitly.
+Only `-speed-test` accepts `-seconds N` (1 to 3600, default 60), `-blocking-reset` and `-batch-limit-ms N` (1 to 1000, default 10). To use `-batch-limit-ms`, include `-gpu-batch auto` explicitly.
 
 If extraction did not preserve the execute permission, use `chmod +x` with the binary name.

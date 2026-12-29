@@ -50,7 +50,7 @@ Usage: mfc-worker-amd -name NAME -wallet ADDRESS [-pool URL] [-device LIST] [-gp
   -gpu-batch SIZE Fixed nonces per launch (default: 8388608). Use a power of two
                   from 131072 to 1073741824 or auto to tune each GPU independently.
                   Auto selects the smallest batch reaching at least 98% of the
-                  best eligible rate on that GPU (p95 batch time up to 8 ms)
+                  best eligible rate on that GPU (p95 batch time up to 10 ms)
   -gpu-load PERCENT  Target active time per GPU, 1 to 100 percent (default: 100)
   -max-temp C|off    GPU temperature target, 40 to 90 °C (default: 85).
                      Above target, reduce duty by 2 percentage points per
@@ -66,7 +66,7 @@ Usage: mfc-worker-amd -name NAME -wallet ADDRESS [-pool URL] [-device LIST] [-gp
 
 Speed test only:
   -seconds N         Measurement duration in seconds, 1 to 3600 (default: 60)
-  -batch-limit-ms N  p95 limit in ms, 1 to 1000 (default: 8). Requires -gpu-batch auto.
+  -batch-limit-ms N  p95 limit in ms, 1 to 1000 (default: 10). Requires -gpu-batch auto.
   -blocking-reset    Reset the result counter with a blocking write for comparison
 
 Double-dash option names are also accepted.
@@ -395,10 +395,15 @@ mod tests {
         #[test]
         fn speed_test_has_local_defaults_and_accepts_options_in_any_order() {
             let Some(AmdCommand::SpeedTest {
-                devices, batch: Some(8_388_608), limits, seconds: 60, limit_ms: 8, blocking_reset: false,
+                devices, batch: Some(8_388_608), limits, seconds: 60, limit_ms: 10, blocking_reset: false,
             }) = parse("-speed-test").unwrap() else { panic!() };
             assert_eq!(devices.resolve(2).unwrap(), [0]);
             assert_eq!(limits, AmdLimits { load: 100, max_temp: Some(85) });
+
+            assert!(matches!(parse("-speed-test -gpu-batch auto").unwrap(),
+                Some(AmdCommand::SpeedTest { batch: None, limit_ms: 10, .. })));
+            assert!(matches!(parse("-speed-test -gpu-batch auto -batch-limit-ms 8").unwrap(),
+                Some(AmdCommand::SpeedTest { batch: None, limit_ms: 8, .. })));
 
             let line = "--seconds 3600 -device all --batch-limit-ms 1000 --speed-test -gpu-batch auto";
             let Some(AmdCommand::SpeedTest {

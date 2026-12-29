@@ -21,7 +21,8 @@ Mining and -speed-test use a fixed batch of 8388608 nonces per OpenCL launch
 by default. Use -gpu-batch N to set another fixed size on all selected cards.
 N must be a power of two from 131072 to 1073741824. Pass -gpu-batch auto to
 tune each card independently. Auto mode selects the smallest batch reaching
-98% of the best rate among batches with a p95 cycle time of 8 ms or less.
+at least 98% of the best rate among batches with a p95 cycle time of 10 ms
+or less.
 
 Load and temperature settings apply independently of the batch size in both
 mining and the local speed test.
@@ -49,11 +50,11 @@ To measure speed locally without a wallet or pool, choose the fixed default,
 automatic selection or the older batch size and blocking counter reset.
 
    .\mfc-worker-amd.exe -speed-test -device 0
-   .\mfc-worker-amd.exe -speed-test -device 0 -gpu-batch auto -batch-limit-ms 8
+   .\mfc-worker-amd.exe -speed-test -device 0 -gpu-batch auto -batch-limit-ms 10
    .\mfc-worker-amd.exe -speed-test -device 0 -gpu-batch 131072 -blocking-reset
 
 Only -speed-test accepts -seconds N (1 to 3600, default 60), -blocking-reset
-and -batch-limit-ms N (1 to 1000, default 8). To use -batch-limit-ms, include
+and -batch-limit-ms N (1 to 1000, default 10). To use -batch-limit-ms, include
 -gpu-batch auto explicitly.
 
 The job lines show each nonce range and the shares found and accepted. Finished

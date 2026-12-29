@@ -126,17 +126,23 @@ Mining and `-speed-test` default to a fixed **8,388,608 nonces per OpenCL launch
 
 Use `-gpu-batch N` to request another fixed size on every selected GPU. Supply a power of two from `131072` to `1073741824` in decimal. Large batches can require more memory and delay job changes. The last launch stops at the end of the assigned range.
 
-Pass `-gpu-batch auto` to tune each GPU independently. Among batches with a 95th percentile (p95) cycle time of at most 8 ms, the worker chooses the smallest batch reaching at least 98% of the best eligible hashrate. A cycle includes resetting the counter and reading the results back to the CPU. Network waits are excluded.
+Pass `-gpu-batch auto` to tune each GPU independently. By default, the worker considers batches with a 95th percentile (p95) cycle time of 10 ms or less. It chooses the smallest batch reaching at least 98% of the best eligible hashrate. A cycle includes resetting the counter and reading the results back to the CPU. Network waits are excluded.
 
-In auto mode each GPU warms up at 131072 nonces for at least 250 ms of full batches. It doubles the size until the first p95 above the limit or the memory ceiling. The comparison uses the median rate of three windows and p95 across their completed batches. A window ends after 20 full batches or 250 ms of GPU cycles. Short range tails do not enter the comparison.
+In auto mode each GPU warms up at 131072 nonces for at least 250 ms of full batches. It doubles the size until the first p95 above the limit or the memory ceiling. The initial scan uses the median rate of three short windows and p95 across their completed batches. Each startup window ends after 20 full batches or 250 ms of GPU cycles, whichever comes first.
 
-Auto mode reduces the batch after two consecutive windows above the time limit. If even the minimum batch exceeds the limit, the worker keeps that size and reports a warning. After at least 30 seconds of work, stable rates trigger another comparison with the adjacent sizes. Tuning on live jobs advances through the assigned nonce range once.
+Once a size is selected, each window covers at least one second of full GPU cycles. Short range tails, idle time and duty pauses do not count. Tuning on live jobs advances through the assigned nonce range once.
+
+- Three consecutive windows with p95 above the limit halve the batch. At the minimum size the worker warns once per sustained slowdown.
+- After three consecutive windows within the limit, the worker compares adjacent sizes if the slowest rate is at least 95% of the fastest. The current size uses the median of those rates and the latest p95. Each neighbor gets about a second of GPU cycles, split into three equal time windows for the median rate. The worker calculates p95 over the whole probe. The same time limit and 98% selection rule apply.
+- If the selected size stays the same, the next comparison waits at least 6, 12, 24 and then 30 active windows on successive checks. Three slow windows can still trigger a reduction at any time. Every size change resets the wait to three windows.
+
+With `MFC_AMD_TIMINGS=1`, the speed test also logs comparisons that leave the batch unchanged. A latency-driven reduction reports the size that produced the slow sample next to the new size.
 
 Run `-speed-test` without a pool, name, or wallet. These commands compare the fixed default, automatic selection and the older 131072-nonce batch with a blocking counter reset on the same GPU.
 
 ```powershell
 .\mfc-worker-amd.exe -speed-test -device 0
-.\mfc-worker-amd.exe -speed-test -device 0 -gpu-batch auto -batch-limit-ms 8
+.\mfc-worker-amd.exe -speed-test -device 0 -gpu-batch auto -batch-limit-ms 10
 .\mfc-worker-amd.exe -speed-test -device 0 -gpu-batch 131072 -blocking-reset
 ```
 
@@ -145,7 +151,7 @@ On Linux, replace `.\mfc-worker-amd.exe` with `./mfc-worker-amd`. Both platforms
 | Option | Effect |
 |---|---|
 | `-seconds N` | Measure for 1 to 3600 seconds after warm-up. The default is 60. |
-| `-batch-limit-ms N` | Requires explicit `-gpu-batch auto`. Set the p95 limit to 1 to 1000 ms. The default is 8. |
+| `-batch-limit-ms N` | Requires explicit `-gpu-batch auto`. Set the p95 limit to 1 to 1000 ms. The default is 10 ms. |
 | `-blocking-reset` | Use the previous blocking counter write in place of the OpenCL buffer fill. |
 
 The speed test runs selected cards sequentially. It uses a synthetic job with a zero target, excludes warm-up and any initial tuning, and counts completed nonces over wall time. The p95 limit applies only to automatic selection. The measured p95 can differ as clocks change or the worker tests a neighbor. Raising the limit can briefly delay display updates and increase memory use during tuning. Each GPU result buffer needs four bytes per nonce (32 MiB at the default size). The worker caps a buffer at half the card's memory or the driver's single-allocation limit, whichever is smaller.

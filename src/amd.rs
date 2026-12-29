@@ -288,8 +288,13 @@ impl GpuMiner {
     }
 
     fn report(&self, d: Decision) {
-        self.notice(format!("batch {} | {:.2} MH/s | p95 {:.3} ms | {}",
-            d.size, d.rate / 1e6, d.p95.as_secs_f64()*1000., d.reason));
+        let batch = if d.measured_size == d.size {
+            format!("batch {}", d.size)
+        } else {
+            format!("batch {} | measured on {}", d.size, d.measured_size)
+        };
+        self.notice(format!("{batch} | {:.2} MH/s | p95 {:.3} ms | {}",
+            d.rate / 1e6, d.p95.as_secs_f64()*1000., d.reason));
     }
 
     fn resize(&mut self, count: usize) -> Result<()> {
@@ -373,7 +378,7 @@ impl GpuMiner {
                         let previous = self.tuner.selected();
                         let ready = self.tuner.ready();
                         if let Some(d) = self.tuner.observe(elapsed) {
-                            if !ready || d.size != previous || d.size == MIN_BATCH {
+                            if self.trace || !ready || d.size != previous || d.size == MIN_BATCH {
                                 self.report(d);
                             }
                             if self.capacity > d.size {
