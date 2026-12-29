@@ -69,6 +69,21 @@ The worker polls about once a second. A generic ACPI zone is displayed separatel
 
 To compare CPU batch sizes on a local test pool, run `python -B tools/check_cpu_batches.py target/release/mfc-worker.exe --threads 8`. The script reports throughput and the delay from sending a replacement to receiving the old job's statistics. Use `--log-dir` to save individual worker logs.
 
+### Experimental CPU build
+
+The default CPU worker uses `sha2`. The opt-in `experimental-cpu-prefix8` feature computes the first eight SHA-256 rounds once per job and shares the result across mining threads. The protocol and the independent CPU check of GPU results keep using `sha2`. Performance depends on the processor, including hardware SHA support.
+
+Build both versions in separate directories and check them against a local test pool on Windows.
+
+```powershell
+cargo build --locked --release --bin mfc-worker
+cargo build --locked --release --bin mfc-worker --features experimental-cpu-prefix8 --target-dir target/cpu-prefix8
+python -B tools/check_worker_pow.py target/release/mfc-worker.exe --threads 8
+python -B tools/check_worker_pow.py target/cpu-prefix8/release/mfc-worker.exe --threads 8
+```
+
+For a paired speed comparison, run `tools/check_cpu_batches.py` once per executable with `--threads 8 --load 100 --batches 4096 --seconds 60 --trials 1`. Alternate the order between pairs.
+
 ## Linux x64
 
 Choose the archive for your hardware. AMD GPUs require an OpenCL driver with OpenCL 1.2 support. NVIDIA GPUs require a driver compatible with CUDA 12.4. [Linux quick start](docs/linux-quick-start.md)

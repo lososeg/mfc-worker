@@ -40,6 +40,8 @@ mod amd_telemetry;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 mod metal_gpu;
 mod mining;
+#[cfg(any(test, feature = "experimental-cpu-prefix8", feature = "amd-opencl", feature = "nvidia-cuda", feature = "metal-gpu"))]
+mod sha256_prefix;
 #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
 mod sha256_job;
 #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]

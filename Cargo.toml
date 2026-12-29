@@ -6,6 +6,7 @@ publish = false
 default-run = "mfc-worker"
 
 [features]
+experimental-cpu-prefix8 = []
 metal-gpu = ["dep:metal", "dep:objc"]
 amd-opencl = ["dep:opencl3", "dep:libloading"]
 nvidia-cuda = ["dep:cudarc"]

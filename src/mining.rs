@@ -146,6 +146,10 @@ impl MiningJob {
 
         match backend {
             Backend::Cpu { threads, completed, control } => {
+                #[cfg(feature = "experimental-cpu-prefix8")]
+                let digest = crate::sha256_prefix::prepare(&pre_hash);
+                #[cfg(not(feature = "experimental-cpu-prefix8"))]
+                let digest = move |nonce| hash_nonce(&pre_hash, nonce);
                 let stride = threads.get() as u64;
                 let end = *range.end();
                 for index in 0..stride {
@@ -158,7 +162,7 @@ impl MiningJob {
                     lanes.push(tokio::task::spawn_blocking(move || {
                         let mut pacer = control.pacer(index as usize);
                         pacer.new_job();
-                        Ok(search(&pre_hash, &share_target, start..=end, stride, &completed, &send, &control, &mut pacer))
+                        Ok(search(digest, &share_target, start..=end, stride, &completed, &send, &control, &mut pacer))
                     }));
                 }
             }
@@ -249,7 +253,7 @@ impl Drop for MiningJob {
 }
 
 fn search(
-    pre_hash: &Hash,
+    digest: impl Fn(u64) -> Hash,
     target: &Hash,
     range: RangeInclusive<u64>,
     stride: u64,
@@ -265,7 +269,7 @@ fn search(
         let before = hashes;
         let mut finished = false;
         for _ in 0..control.batch {
-            let hash = hash_nonce(pre_hash, nonce);
+            let hash = digest(nonce);
             hashes = hashes.saturating_add(1);
             if hash <= *target && !send.submit(nonce, &hash) {
                 finished = true;
