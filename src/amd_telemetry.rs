@@ -1,4 +1,10 @@
-use std::{ffi::c_void, mem::size_of, ptr::null_mut, thread, time::Duration};
+use std::{
+    ffi::c_void,
+    mem::size_of,
+    ptr::null_mut,
+    thread,
+    time::{Duration, Instant},
+};
 
 use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
 use tokio::sync::watch;
@@ -12,25 +18,57 @@ type Sample<T> = unsafe extern "C" fn(Handle, i32, *mut T) -> i32;
 type IndexedSample<T> = unsafe extern "C" fn(Handle, i32, i32, *mut T) -> i32;
 type PciSlot = (u8, u8, u8);
 
-// Sensor indices in the ADL PMLog ABI.
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+// ADL_PMLOG_SENSORS and ADL_THROTTLE_NOTIFICATION in AMD's ADL SDK:
+// https://github.com/GPUOpen-LibrariesAndSDKs/display-library/blob/84c881cb2136f04287eb3af12de00a9e2867aa9e/include/adl_defines.h#L2045-L2090
 const CORE_CLOCK: usize = 1;
 const MEMORY_CLOCK: usize = 2;
 const EDGE_TEMPERATURE: usize = 8;
+const MEMORY_TEMPERATURE: usize = 9;
 const FAN_RPM: usize = 14;
 const GPU_ACTIVITY: usize = 19;
 const ASIC_POWER: usize = 23;
 const HOTSPOT_TEMPERATURE: usize = 27;
+const THROTTLER_STATUS: usize = 35;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct Sensors {
+    pub(crate) sampled_at: Option<Instant>,
     pub(crate) temperature: Option<f64>,
     pub(crate) hotspot: Option<f64>,
+    pub(crate) memory_temperature: Option<f64>,
+    // GPU throttling in the driver's last sampling period. Bits 0/1/2: power, thermal, current.
+    pub(crate) throttling: Option<u32>,
     pub(crate) load: Option<i32>,
     pub(crate) core: Option<f64>,
     pub(crate) memory: Option<f64>,
     pub(crate) vram: Option<i32>,
     pub(crate) power: Option<f64>,
     pub(crate) fan: Option<i32>,
+}
+
+impl Sensors {
+    pub(crate) fn fresh_temperature(self, now: Instant) -> Option<(Instant, f64)> {
+        let stamp = self.sampled_at?;
+        if now.saturating_duration_since(stamp) >= Duration::from_secs(3) {
+            return None;
+        }
+        let hottest = [self.temperature, self.hotspot, self.memory_temperature]
+            .into_iter()
+            .flatten()
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .reduce(f64::max)?;
+        Some((stamp, hottest))
+    }
+
+    fn sampled(mut self, started_at: Instant) -> Self {
+        // A failed poll must not make empty readings look fresh.
+        if self != Self::default() {
+            self.sampled_at = Some(started_at);
+        }
+        self
+    }
 }
 
 // ADL 2 uses the Windows AdapterInfo layout, including its Windows-only fields.
@@ -64,6 +102,23 @@ struct Sensor {
 struct PmLog {
     size: i32,
     sensors: [Sensor; 256],
+}
+
+impl PmLog {
+    fn metric(&self, id: usize) -> Option<i32> {
+        let sensor = self.sensors[id];
+        (sensor.supported != 0).then_some(sensor.value)
+    }
+
+    fn thermals(&self) -> Sensors {
+        Sensors {
+            temperature: self.metric(EDGE_TEMPERATURE).map(f64::from),
+            hotspot: self.metric(HOTSPOT_TEMPERATURE).map(f64::from),
+            memory_temperature: self.metric(MEMORY_TEMPERATURE).map(f64::from),
+            throttling: self.metric(THROTTLER_STATUS).map(|mask| mask as u32),
+            ..Sensors::default()
+        }
+    }
 }
 
 unsafe extern "C" {
@@ -137,6 +192,8 @@ impl Adl {
     }
 
     fn sample(&self, index: i32) -> Sensors {
+        // Include any time spent waiting on the driver in the age of the reading.
+        let started_at = Instant::now();
         let log = self.read(
             b"ADL2_New_QueryPMLogData_Get\0",
             index,
@@ -145,12 +202,8 @@ impl Adl {
                 sensors: [Sensor::default(); 256],
             },
         );
-        let metric = |id: usize| {
-            log.as_ref().and_then(|log| {
-                let sensor = log.sensors[id];
-                (sensor.supported != 0).then_some(sensor.value)
-            })
-        };
+        let metric = |id| log.as_ref().and_then(|log| log.metric(id));
+        let thermals = log.as_ref().map(PmLog::thermals).unwrap_or_default();
         let mut activity = [0_i32; 10];
         activity[0] = size_of::<[i32; 10]>() as i32;
         let activity = if [CORE_CLOCK, MEMORY_CLOCK, GPU_ACTIVITY]
@@ -167,7 +220,7 @@ impl Adl {
                 .or_else(|| activity.map(|activity| f64::from(activity[field]) / 100.0))
         };
         Sensors {
-            temperature: metric(EDGE_TEMPERATURE).map(f64::from).or_else(|| {
+            temperature: thermals.temperature.or_else(|| {
                 self.read_indexed(b"ADL2_Overdrive5_Temperature_Get\0", index, 0, [8, 0])
                     .map(|value| f64::from(value[1]) / 1000.0)
                     .or_else(|| {
@@ -175,7 +228,6 @@ impl Adl {
                             .map(|value| f64::from(value) / 1000.0)
                     })
             }),
-            hotspot: metric(HOTSPOT_TEMPERATURE).map(f64::from),
             load: metric(GPU_ACTIVITY)
                 .or_else(|| activity.map(|activity| activity[4]))
                 .filter(|value| (0..=100).contains(value)),
@@ -198,7 +250,9 @@ impl Adl {
                         .map(|value| value[2])
                 })
                 .filter(|&value| value >= 0),
+            ..thermals
         }
+        .sampled(started_at)
     }
 
     fn read<T>(&self, name: &[u8], index: i32, mut value: T) -> Option<T> {
@@ -244,6 +298,7 @@ pub(crate) fn monitor(slots: Vec<Option<PciAddress>>) -> watch::Receiver<Vec<Sen
         while !sender.is_closed() {
             if let Some(adl) = Adl::new() {
                 while !sender.is_closed() {
+                    let started_at = Instant::now();
                     let adapters = adl.adapters().unwrap_or_default();
                     let sensors = slots
                         .iter()
@@ -257,12 +312,68 @@ pub(crate) fn monitor(slots: Vec<Option<PciAddress>>) -> watch::Receiver<Vec<Sen
                     if sender.send(sensors).is_err() {
                         return;
                     }
-                    thread::sleep(Duration::from_secs(2));
+                    thread::sleep(POLL_INTERVAL.saturating_sub(started_at.elapsed()));
                 }
             } else {
-                thread::sleep(Duration::from_secs(10));
+                thread::sleep(POLL_INTERVAL);
             }
         }
     });
     receiver
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pmlog_maps_memory_and_gpu_throttling_independently_of_clocks_and_cpu() {
+        let mut log = PmLog {
+            size: size_of::<PmLog>() as i32,
+            sensors: [Sensor::default(); 256],
+        };
+        for (index, value) in [
+            (2, 1900),
+            (8, 62),
+            (9, 73),
+            (27, 81),
+            (35, 0b101),
+            (45, 0b010),
+        ] {
+            log.sensors[index] = Sensor {
+                supported: 1,
+                value,
+            };
+        }
+        let now = Instant::now();
+        let readings = log.thermals().sampled(now);
+        assert_eq!(readings.sampled_at, Some(now));
+        assert_eq!(readings.temperature, Some(62.0));
+        assert_eq!(readings.memory_temperature, Some(73.0));
+        assert_eq!(readings.hotspot, Some(81.0));
+        assert_eq!(readings.throttling, Some(0b101));
+        log.sensors[35].value = 0;
+        assert_eq!(log.thermals().throttling, Some(0));
+    }
+
+    #[test]
+    fn missing_sensors_do_not_produce_values_or_refresh_an_empty_sample() {
+        let log = PmLog {
+            size: size_of::<PmLog>() as i32,
+            sensors: [Sensor {
+                supported: 0,
+                value: 99,
+            }; 256],
+        };
+        let now = Instant::now();
+        let readings = log.thermals().sampled(now);
+        assert_eq!(readings.memory_temperature, None);
+        assert_eq!(readings.throttling, None);
+        assert_eq!(readings.sampled_at, None);
+        let fallback = Sensors {
+            temperature: Some(54.0),
+            ..readings
+        };
+        assert_eq!(fallback.sampled(now).sampled_at, Some(now));
+    }
 }

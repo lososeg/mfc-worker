@@ -92,11 +92,15 @@ pub async fn run_amd() -> Result<()> {
             _ => {}
         }
     }
-    let Some(arguments) = args::Arguments::parse_gpu(command).context("Run mfc-worker-amd -help for usage")? else {
+    let Some(command) = args::parse_amd(command).context("Run mfc-worker-amd -help for usage")? else {
         print!("{}", args::AMD_HELP);
         return Ok(());
     };
-    multi_gpu::run_amd(arguments).await
+    match command {
+        args::AmdCommand::Mine(arguments, batch, limits) => multi_gpu::run_amd(arguments, batch, limits).await,
+        args::AmdCommand::SpeedTest { devices, batch, limits, seconds, limit_ms, blocking_reset } =>
+            amd::speed_test(devices, batch, limits, seconds, limit_ms, blocking_reset),
+    }
 }
 
 #[cfg(all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -292,7 +296,10 @@ async fn run_session(
     backend: &Backend,
     progress: &mut Progress,
 ) -> Result<anyhow::Error> {
-    let mut active = None;
+    let mut active: Option<MiningJob> = None;
+    #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
+    let mut amd_template = None;
+    let mut requested_at: Option<StdInstant> = None;
     let mut heartbeat = interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut awaiting_pong = false;
@@ -313,15 +320,34 @@ async fn run_session(
                             let share_target = decode_hash(&share_target)
                                 .context("invalid share target").context(InvalidPoolMessage)?;
                             let nonce_count = u128::from(*range.end()) - u128::from(*range.start()) + 1;
+                            #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
+                            if matches!(backend, Backend::Amd { .. }) {
+                                let target = decode_hash(&template.target)
+                                    .context("invalid network target").context(InvalidPoolMessage)?;
+                                // A difficulty replacement can keep the same block template.
+                                // The pool still accepts a block solution under the old job ID.
+                                if amd_template == Some((pre_hash, target))
+                                    && let Some(job) = active.as_mut()
+                                    && let Some(nonce) = job.final_candidate(&pre_hash, &target).await
+                                {
+                                    progress.found_share();
+                                    send_worker_message(&mut socket, WorkerMessage::SubmitShare {
+                                        job_id: job.id, nonce: nonce.to_string(),
+                                    }).await?;
+                                }
+                                amd_template = Some((pre_hash, target));
+                            }
                             if let Some(stats) = finish_active_job(&mut active, progress).await? {
                                 send_worker_message(&mut socket, stats).await?;
                             }
                             active = Some(MiningJob::start(
                                 job_id, pre_hash, share_target, range, backend, received_at,
+                                requested_at.take().map(|t| received_at.saturating_duration_since(t)).unwrap_or_default(),
                             ));
                             progress.start(job_id, block_height, nonce_count);
                         }
                         ServerMessage::Idle => {
+                            requested_at = None;
                             if let Some(stats) = finish_active_job(&mut active, progress).await? {
                                 send_worker_message(&mut socket, stats).await?;
                             }
@@ -354,6 +380,7 @@ async fn run_session(
                             if let Some(stats) = finish_active_job(&mut active, progress).await? {
                                 send_worker_message(&mut socket, stats).await?;
                             }
+                            requested_at = Some(StdInstant::now());
                             WorkerMessage::NextRange { job_id }
                         }
                     };

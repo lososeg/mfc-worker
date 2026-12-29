@@ -86,6 +86,86 @@ The panel at the bottom shows the average hashrate over the last 10 seconds for 
 
 To build from source on Windows, run `cargo build --release --features amd-opencl --bin mfc-worker-amd`. The worker loads OpenCL from the driver at runtime, so the build requires no OpenCL SDK.
 
+### AMD load and temperature limits
+
+The same load and temperature settings apply to mining and `-speed-test`. Each selected GPU has its own controller. The command below measures two minutes at 60% requested duty on Windows.
+
+```powershell
+.\mfc-worker-amd.exe -speed-test -device 0 -gpu-load 60 -max-temp 85 -seconds 120
+```
+
+`-gpu-load N` sets the target percentage of wall time spent processing OpenCL batches (1–100, default 100). On Windows and Linux, the worker waits between launches and accounts for timer oversleep. The first batch of a replacement job may start one slot early. Subsequent waits still account for that work. A new job, Idle or disconnect interrupts a pending wait. Batch timing excludes waits, while the overall hashrate includes them.
+
+Set `-max-temp C` to a whole number from 40 to 90 °C (default 85). This is a temperature target. The GPU can exceed it while the worker gradually reduces duty. On Windows the worker polls AMD ADL about once a second. It uses the highest fresh temperature available for each GPU's core, hot spot or memory and makes at most one adjustment per fresh reading.
+
+| Temperature | Action |
+|---|---|
+| Above the target | Reduce duty by 2 percentage points, down to 0%. |
+| Exactly at the target | Keep the current duty, including a pause at 0%. |
+| Below the target | Increase duty by 2 percentage points, up to `-gpu-load`. |
+
+At 0% duty the card pauses, keeps its pool connection and follows job changes. The first fresh reading below the target resumes work at 2% duty or the requested duty, whichever is lower. The card continues with the first unprocessed nonce of the latest active job.
+
+Use `-max-temp off` to apply only the requested duty (100% if omitted) and suppress temperature warnings. Available sensor readings remain visible. Driver protection and fan settings stay unchanged.
+
+If no usable temperature is available, the worker runs at the requested duty, even if the card was paused. This includes a missing or ambiguous PCI match, failed reads and data at least three seconds old. A warning stays below the affected GPU's readings in the bottom panel until a fresh temperature restores control. It stays out of the job history. Redirected output includes the warning in the periodic panel snapshots. The standalone `-speed-test` prints it once per outage. Linux currently has no temperature source, so the default and numeric settings produce a warning.
+
+```powershell
+.\mfc-worker-amd.exe -speed-test -gpu-load 60 -max-temp off
+```
+
+The console shows the current duty target and thermal state. The driver's instantaneous `Load` reading can differ from `busy_pct`, the measured fraction of elapsed time in OpenCL cycles. For one-second speed-test samples, set `MFC_AMD_TIMINGS=1` for the test process. The diagnostic includes interval speed in MH/s and the raw GPU throttle flags where supported.
+
+#### Earlier RX 480 measurements
+
+Before percentage-based thresholds were introduced, one RX 480 8 GiB with driver 3444.0 held 48% duty for five minutes with a fixed batch of 8388608 nonces and a 90 °C stop limit. It averaged 574 MH/s at 79–84 °C. This driver had no readable hardware throttle flag. Repeat the test under the current policy to choose a duty target for your cooling and other workloads.
+
+### AMD batch size and local speed test on Windows and Linux
+
+Mining and `-speed-test` default to a fixed **8,388,608 nonces per OpenCL launch** on every selected AMD GPU. Omitting `-gpu-batch` is equivalent to `-gpu-batch 8388608`. Batch size is independent of `-gpu-load` and `-max-temp`, which still default to 100% and 85 °C.
+
+Use `-gpu-batch N` to request another fixed size on every selected GPU. Supply a power of two from `131072` to `1073741824` in decimal. Large batches can require more memory and delay job changes. The last launch stops at the end of the assigned range.
+
+Pass `-gpu-batch auto` to tune each GPU independently. Among batches with a 95th percentile (p95) cycle time of at most 8 ms, the worker chooses the smallest batch reaching at least 98% of the best eligible hashrate. A cycle includes resetting the counter and reading the results back to the CPU. Network waits are excluded.
+
+In auto mode each GPU warms up at 131072 nonces for at least 250 ms of full batches. It doubles the size until the first p95 above the limit or the memory ceiling. The comparison uses the median rate of three windows and p95 across their completed batches. A window ends after 20 full batches or 250 ms of GPU cycles. Short range tails do not enter the comparison.
+
+Auto mode reduces the batch after two consecutive windows above the time limit. If even the minimum batch exceeds the limit, the worker keeps that size and reports a warning. After at least 30 seconds of work, stable rates trigger another comparison with the adjacent sizes. Tuning on live jobs advances through the assigned nonce range once.
+
+Run `-speed-test` without a pool, name, or wallet. These commands compare the fixed default, automatic selection and the older 131072-nonce batch with a blocking counter reset on the same GPU.
+
+```powershell
+.\mfc-worker-amd.exe -speed-test -device 0
+.\mfc-worker-amd.exe -speed-test -device 0 -gpu-batch auto -batch-limit-ms 8
+.\mfc-worker-amd.exe -speed-test -device 0 -gpu-batch 131072 -blocking-reset
+```
+
+On Linux, replace `.\mfc-worker-amd.exe` with `./mfc-worker-amd`. Both platforms accept `-device 0,1` or `-device all`. The following options apply only to `-speed-test`.
+
+| Option | Effect |
+|---|---|
+| `-seconds N` | Measure for 1 to 3600 seconds after warm-up. The default is 60. |
+| `-batch-limit-ms N` | Requires explicit `-gpu-batch auto`. Set the p95 limit to 1 to 1000 ms. The default is 8. |
+| `-blocking-reset` | Use the previous blocking counter write in place of the OpenCL buffer fill. |
+
+The speed test runs selected cards sequentially. It uses a synthetic job with a zero target, excludes warm-up and any initial tuning, and counts completed nonces over wall time. The p95 limit applies only to automatic selection. The measured p95 can differ as clocks change or the worker tests a neighbor. Raising the limit can briefly delay display updates and increase memory use during tuning. Each GPU result buffer needs four bytes per nonce (32 MiB at the default size). The worker caps a buffer at half the card's memory or the driver's single-allocation limit, whichever is smaller.
+
+#### Windows RX 480 measurements before automatic temperature control
+
+On a Radeon RX 480 8 GiB with OpenCL driver 3444.0, the Windows x64 release build produced the following local results. Each row shows the median of three 60-second runs, excluding warm-up. The last column is the median of the three per-run p95 values.
+
+| Batch settings | MH/s | Cycle p95, ms |
+|---|---:|---:|
+| 131072 with `-blocking-reset` | 357 | 0.48 |
+| Auto, 8 ms, back-to-back load tests | 901 | 4.89 |
+| Auto, 8 ms, 60 seconds idle before each run | 1200 | 7.39 |
+
+The card reached 87 °C during the continuous test series. Raising the selection limit to 50–1000 ms yielded medians of 918–941 MH/s under continuous load. These measurements exclude pool communication. On a separate loopback test, p95 from receiving a new job to calling OpenCL was 6.65 ms across 60 job changes with automatic batch selection enabled. The new AMD modes still need build and hardware verification on Linux.
+
+### Check AMD results against the CPU
+
+Run `cargo test --release --features amd-opencl --lib -- --ignored --test-threads=1` on an AMD machine to include the large-batch and partial-range tests. Run `python tools/check_amd_switch.py target/release/mfc-worker-amd.exe` on Windows to exercise job replacements, idle, reconnects and range exhaustion on a loopback server. On Linux use `python3` and omit `.exe`. The script enables `MFC_AMD_TIMINGS=1` for the test process to measure the time from receiving a job to calling OpenCL for its first dispatch. It measures the wait for a new range separately.
+
 From the repository root, run `python tools/check_amd_opencl.py` on Windows or `python3 tools/check_amd_opencl.py` on Linux to compare the OpenCL kernel against CPU SHA-256 for 60 seconds. The test requires Python 3 and an AMD OpenCL driver. Use `--gpu-index 1` to select the second AMD GPU. It runs locally and reports missed valid shares and false matches for fixed thresholds and constructed boundary cases. The boundary results include both compiler modes. An exit code of `1` flags a discrepancy.
 
 ## Verify worker share submissions

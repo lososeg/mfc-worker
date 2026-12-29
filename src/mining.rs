@@ -41,6 +41,8 @@ pub struct MiningJob {
     stopped: Arc<AtomicBool>,
     started_at: Instant,
     lanes: Vec<JoinHandle<anyhow::Result<u64>>>,
+    #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
+    amd_wait: Option<Arc<crate::amd::Pause>>,
 }
 
 pub(crate) struct Measurements {
@@ -66,10 +68,13 @@ impl MiningJob {
         range: RangeInclusive<u64>,
         backend: &Backend,
         started_at: Instant,
+        _range_wait: Duration,
     ) -> Self {
         let (send, shares) = mpsc::channel(64);
         let stopped = Arc::new(AtomicBool::new(false));
         let mut lanes = Vec::new();
+        #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
+        let mut amd_wait = None;
 
         match backend {
             Backend::Cpu { threads, completed } => {
@@ -99,11 +104,14 @@ impl MiningJob {
             }
             #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
             Backend::Amd { gpu, completed } => {
+                let pause = Arc::new(crate::amd::Pause::default());
+                amd_wait = Some(pause.clone());
                 let gpu = gpu.clone();
                 let stopped = stopped.clone();
                 let completed = completed.clone();
                 lanes.push(tokio::task::spawn_blocking(move || {
                     let mut gpu = gpu.lock().map_err(|_| anyhow::anyhow!("AMD GPU miner lock is poisoned"))?;
+                    gpu.job_received(id, started_at, _range_wait, pause);
                     gpu.search(&pre_hash, &share_target, range, &stopped, &completed, &send)
                 }));
             }
@@ -123,7 +131,22 @@ impl MiningJob {
             stopped,
             started_at,
             lanes,
+            #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
+            amd_wait,
         }
+    }
+
+    /// Stop new launches while keeping the bounded receiver open for any
+    /// pending results of the last AMD dispatch on this same template.
+    #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
+    pub(crate) async fn final_candidate(&mut self, pre_hash: &Hash, target: &Hash) -> Option<u64> {
+        self.cancel_dispatches();
+        while let Some(nonce) = self.shares.recv().await {
+            if hash_nonce(pre_hash, nonce) <= *target {
+                return Some(nonce);
+            }
+        }
+        None
     }
 
     pub(crate) async fn finish(mut self) -> anyhow::Result<Measurements> {
@@ -138,8 +161,16 @@ impl MiningJob {
         })
     }
 
-    fn stop(&mut self) {
+    fn cancel_dispatches(&mut self) {
         self.stopped.store(true, Ordering::Relaxed);
+        #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
+        if let Some(wait) = self.amd_wait.take() {
+            wait.cancel();
+        }
+    }
+
+    fn stop(&mut self) {
+        self.cancel_dispatches();
         // Closing the receiver also wakes threads blocked while sending a share.
         self.shares.close();
     }
@@ -186,6 +217,34 @@ fn search(
 mod tests {
     use super::*;
 
+    #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
+    #[tokio::test]
+    async fn same_template_replacement_drains_last_batch_for_a_network_solution() {
+        let pre = [42; 32];
+        let (tx, shares) = mpsc::channel(1);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let signal = stopped.clone();
+        let mut nonces = [10, 11];
+        nonces.sort_by_key(|&n| hash_nonce(&pre, n));
+        let [block, ordinary] = nonces;
+        let lane = tokio::spawn(async move {
+            // Deliver one in-flight result after the worker has requested cancellation.
+            while !signal.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+            tx.send(ordinary).await.unwrap();
+            tx.send(block).await.unwrap();
+            Ok(2)
+        });
+        let mut job = MiningJob {
+            id: 1, shares, stopped, started_at: Instant::now(), lanes: vec![lane], amd_wait: None,
+        };
+        let result = tokio::time::timeout(Duration::from_secs(2),
+            job.final_candidate(&pre, &hash_nonce(&pre, block))).await.unwrap();
+        assert_eq!(result, Some(block));
+        assert_eq!(job.finish().await.unwrap().hashes, 2);
+    }
+
     #[tokio::test]
     async fn lanes_cover_the_inclusive_range_once_even_at_u64_max() {
         let first = u64::MAX - 8;
@@ -196,6 +255,7 @@ mod tests {
             first..=u64::MAX,
             &Backend::Cpu { threads: NonZeroUsize::new(3).unwrap(), completed: Arc::default() },
             Instant::now(),
+            Duration::ZERO,
         );
         let mut received = Vec::new();
         while let Some(nonce) = job.shares.recv().await {
@@ -216,6 +276,7 @@ mod tests {
             0..=9,
             &Backend::Cpu { threads: NonZeroUsize::new(3).unwrap(), completed: completed.clone() },
             Instant::now(),
+            Duration::ZERO,
         );
         assert_eq!(job.shares.recv().await, None);
         assert_eq!(job.finish().await.unwrap().hashes, 10);

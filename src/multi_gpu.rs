@@ -119,11 +119,19 @@ struct Row {
     completed: Arc<AtomicU64>,
     hashrate: HashrateWindow,
     rate: f64,
+    #[cfg(all(windows, feature = "amd-opencl"))]
+    thermal: Option<watch::Receiver<(u8, amd::ThermalState)>>,
+    #[cfg(all(target_os = "linux", feature = "amd-opencl"))]
+    amd_limits: Option<crate::args::AmdLimits>,
 }
 
 #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
-pub(crate) async fn run_amd(arguments: Arguments) -> Result<()> {
-    let inventory = amd::inventory()?.into_iter().map(Device::Amd).collect();
+pub(crate) async fn run_amd(arguments: Arguments, batch: Option<usize>, limits: crate::args::AmdLimits) -> Result<()> {
+    let inventory = amd::inventory()?.into_iter().map(|mut device| {
+        device.batch = batch;
+        device.limits = limits;
+        Device::Amd(device)
+    }).collect();
     run(arguments, inventory, "AMD").await
 }
 
@@ -175,6 +183,35 @@ async fn run(arguments: Arguments, inventory: Vec<Device>, vendor: &'static str)
     let (history, messages) = mpsc::channel(HISTORY_CAPACITY);
     for index in indices {
         let device = inventory[index].clone();
+        #[cfg(all(windows, feature = "amd-opencl"))]
+        let mut thermal = None;
+        #[cfg(all(target_os = "linux", feature = "amd-opencl"))]
+        let mut amd_limits = None;
+        #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
+        let device = match device {
+            Device::Amd(mut gpu) => {
+                gpu.history = Some(history.clone());
+                #[cfg(target_os = "linux")]
+                {
+                    amd_limits = Some(gpu.limits);
+                }
+                #[cfg(windows)]
+                if let Some(rx) = &sensors {
+                    gpu.monitor = Some((rx.clone(), rows.len()));
+                    let initial = if gpu.limits.max_temp.is_some() {
+                        amd::ThermalState::Starting
+                    } else {
+                        amd::ThermalState::Off
+                    };
+                    let (tx, status) = watch::channel((gpu.limits.load, initial));
+                    thermal = Some(status);
+                    gpu.status = Some(tx);
+                }
+                Device::Amd(gpu)
+            }
+            #[cfg(all(feature = "nvidia-cuda", target_arch = "x86_64"))]
+            other => other,
+        };
         let worker = name_for(&arguments.name, index, multiple);
         let headers = worker_headers(&worker, &arguments.wallet)?;
         let (progress, stats) = Progress::new(multiple.then_some(index), history.clone());
@@ -187,6 +224,10 @@ async fn run(arguments: Arguments, inventory: Vec<Device>, vendor: &'static str)
             completed: completed.clone(),
             hashrate: HashrateWindow::new(Instant::now(), 0),
             rate: 0.0,
+            #[cfg(all(windows, feature = "amd-opencl"))]
+            thermal,
+            #[cfg(all(target_os = "linux", feature = "amd-opencl"))]
+            amd_limits,
         });
         workers.spawn(supervise(device, uri.clone(), headers, progress, completed));
     }
@@ -204,16 +245,7 @@ async fn run(arguments: Arguments, inventory: Vec<Device>, vendor: &'static str)
 
 #[cfg(all(windows, feature = "amd-opencl"))]
 fn unique_slot(inventory: &[Device], index: usize) -> Option<PciAddress> {
-    // ADL does not provide a PCI domain. Avoid assigning a sensor when BDF is ambiguous.
-    let address = inventory[index].amd_pci()?;
-    let key = address.adl_key()?;
-    (inventory
-        .iter()
-        .filter_map(Device::amd_pci)
-        .filter(|pci| (pci.bus, pci.device, pci.function) == key)
-        .count()
-        == 1)
-        .then_some(address)
+    inventory[index].amd_pci()?.unique(inventory.iter().filter_map(Device::amd_pci))
 }
 
 fn name_for(base: &str, index: usize, multiple: bool) -> String {
@@ -310,6 +342,8 @@ fn start_console(
     messages: mpsc::Receiver<String>,
 ) -> Result<()> {
     let multiple = rows.len() > 1;
+    #[cfg(all(windows, feature = "amd-opencl"))]
+    let started = Instant::now();
     start_display(messages, move |now| {
         for row in &mut rows {
             row.rate = row.hashrate.sample(now, row.completed.load(Ordering::Relaxed));
@@ -331,11 +365,24 @@ fn start_console(
                 };
                 format!("{prefix}{}{}", job.headline(), job.confirmed())
             }));
-            panel.push(render_status(row, &stats, now));
+            let status = render_status(row, &stats, now);
             #[cfg(all(windows, feature = "amd-opencl"))]
-            if let Some(sensor) = readings.next() {
-                panel.push(render_amd_sensors(*sensor));
+            if let Some(thermal) = &row.thermal {
+                push_amd_card(
+                    &mut panel, row.index, status, *thermal.borrow(),
+                    readings.next().copied().unwrap_or_default(), now, started,
+                );
+                continue;
             }
+            #[cfg(all(target_os = "linux", feature = "amd-opencl"))]
+            if let Some(limits) = row.amd_limits {
+                panel.push(format!("{status} | Duty={}%", limits.load));
+                if limits.max_temp.is_some() {
+                    panel.push(format!("  GPU {} | {}", row.index, amd::NO_TEMPERATURE));
+                }
+                continue;
+            }
+            panel.push(status);
         }
         (active, panel)
     }).context("could not start the console thread")
@@ -354,17 +401,55 @@ fn render_status(row: &Row, stats: &Statistics, now: Instant) -> String {
 }
 
 #[cfg(all(windows, feature = "amd-opencl"))]
-fn render_amd_sensors(sensors: Sensors) -> String {
+fn push_amd_card(
+    panel: &mut Vec<String>,
+    index: usize,
+    status: String,
+    (duty, state): (u8, amd::ThermalState),
+    sensors: Sensors,
+    now: Instant,
+    started: Instant,
+) {
+    use amd::ThermalState;
+    // ADL keeps polling while the worker is idle. The last dispatch status
+    // alone cannot tell us when the sensor drops out or returns.
+    let initializing = state == ThermalState::Starting
+        && sensors.sampled_at.is_none()
+        && now.duration_since(started) < Duration::from_secs(1);
+    let missing = state != ThermalState::Off
+        && !initializing
+        && sensors.fresh_temperature(now.into_std()).is_none();
+    let mut line = format!("{status} | Duty={duty}%");
+    let show_state = match state {
+        ThermalState::Missing => false,
+        ThermalState::Starting => initializing,
+        _ => !missing,
+    };
+    if show_state {
+        line.push(' ');
+        line.push_str(state.label());
+    }
+    panel.push(line);
+    panel.push(render_amd_sensors(sensors));
+    if missing {
+        panel.push(format!("  GPU {index} | {}", amd::NO_TEMPERATURE));
+    }
+}
+
+#[cfg(all(windows, feature = "amd-opencl"))]
+pub(crate) fn render_amd_sensors(sensors: Sensors) -> String {
     let temperature = value(sensors.temperature.map(|v| format!("{v:.1}")), "°C");
     format!(
-        "  T={temperature:>7} | Hot={:>7} | Load={:>4} | Core={:>8} | Mem={:>8} | VRAM={:>8} | ASIC={:>8} | Fan={:>8}",
+        "  T={temperature:>7} | Hot={:>7} | Load={:>4} | Core={:>8} | Mem={:>8} | VRAM={:>8} | ASIC={:>8} | Fan={:>8} | MemT={:>7} | Throttle={}",
         value(sensors.hotspot.map(|v| format!("{v:.0}")), "°C"),
         value(sensors.load, "%"),
         value(sensors.core.map(|v| format!("{v:.0}")), "MHz"),
         value(sensors.memory.map(|v| format!("{v:.0}")), "MHz"),
         value(sensors.vram, "MB"),
         value(sensors.power.map(|v| format!("{v:.1}")), "W"),
-        value(sensors.fan, "RPM")
+        value(sensors.fan, "RPM"),
+        value(sensors.memory_temperature.map(|v| format!("{v:.0}")), "°C"),
+        value(sensors.throttling, "")
     )
 }
 
@@ -383,6 +468,56 @@ mod tests {
         PAYOUT_ADDRESS_HEADER,
         tests::{TEST_WALLET, accept_worker_with, job_frame, receive_worker},
     };
+
+    #[cfg(all(windows, feature = "amd-opencl"))]
+    #[test]
+    fn temperature_warning_is_below_only_the_affected_card_and_clears_while_idle() {
+        use amd::{NO_TEMPERATURE, ThermalState};
+        let now = Instant::now();
+        let started = now - Duration::from_secs(4);
+        let fresh = Sensors {
+            sampled_at: Some(now.into_std()),
+            hotspot: Some(70.0),
+            ..Sensors::default()
+        };
+        let stale = Sensors {
+            sampled_at: Some((now - Duration::from_secs(3)).into_std()),
+            ..fresh
+        };
+        let mut panel = Vec::new();
+        for (index, state, sample) in [
+            (4, ThermalState::Normal, stale),
+            (2, ThermalState::Missing, fresh),
+            (5, ThermalState::Off, Sensors::default()),
+        ] {
+            push_amd_card(&mut panel, index, format!("GPU {index}"), (63, state), sample, now, started);
+        }
+        assert_eq!(panel.len(), 7);
+        assert_eq!(panel[1], render_amd_sensors(stale));
+        assert_eq!(panel[2], format!("  GPU 4 | {NO_TEMPERATURE}"));
+        assert!(panel[3].starts_with("GPU 2"));
+        assert!(panel[5].contains("temperature control off"));
+        assert_eq!(panel.join("\n").matches(NO_TEMPERATURE).count(), 1);
+    }
+
+    #[cfg(all(windows, feature = "amd-opencl"))]
+    #[test]
+    fn missing_temperature_appears_once_in_the_panel_after_the_first_poll_grace() {
+        use amd::{NO_TEMPERATURE, ThermalState};
+        let started = Instant::now();
+        for (seconds, state, expected) in [
+            (0, ThermalState::Starting, 0),
+            (1, ThermalState::Starting, 1),
+            (2, ThermalState::Missing, 1),
+        ] {
+            let mut panel = Vec::new();
+            push_amd_card(
+                &mut panel, 0, "GPU 0".into(), (100, state), Sensors::default(),
+                started + Duration::from_secs(seconds), started,
+            );
+            assert_eq!(panel.join("\n").matches(NO_TEMPERATURE).count(), expected);
+        }
+    }
 
     #[test]
     fn gpu_keeps_each_jobs_nonces_and_confirmations_separate() {
