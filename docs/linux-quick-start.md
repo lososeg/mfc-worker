@@ -26,6 +26,8 @@ Replace `YOUR_PUBLIC_MFCHAIN_ADDRESS` with your public payout address. Replace `
 ./mfc-worker-nvidia -pool 'wss://POOL_DOMAIN/v1/work' -name nvidia-1 -wallet 'YOUR_PUBLIC_MFCHAIN_ADDRESS' -device 0
 ```
 
+The CPU worker defaults to `-cpu-hash auto`. It uses `sha2` when SHA-NI is available and `prefix8` otherwise. The CPU panel shows the selection. Use `-cpu-hash sha2` or `-cpu-hash prefix8` to choose manually.
+
 Use `-device 0,1` or `-device all` to run several GPUs in one process. Each selected GPU connects separately with the same wallet. The Linux GPU panel shows per-card status, hash rates, and share counts. Press Ctrl+C to stop a worker.
 
 All three workers accept `-load N` to set the target active time per CPU mining thread or GPU from 1 to 100% (default 100%). A job change interrupts any wait between batches. Load and batch size are independent.

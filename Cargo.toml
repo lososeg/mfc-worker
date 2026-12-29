@@ -6,7 +6,6 @@ publish = false
 default-run = "mfc-worker"
 
 [features]
-experimental-cpu-prefix8 = []
 metal-gpu = ["dep:metal", "dep:objc"]
 amd-opencl = ["dep:opencl3", "dep:libloading"]
 nvidia-cuda = ["dep:cudarc"]
@@ -34,6 +33,10 @@ objc = { version = "0.2", optional = true }
 [workspace]
 members = ["protocol"]
 resolver = "3"
+
+# sha2 0.10 enables its runtime SHA2 dispatch on ARM64 only with this feature.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
 
 [dependencies]
 anyhow = "1"

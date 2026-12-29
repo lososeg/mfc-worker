@@ -2,6 +2,7 @@ use std::num::NonZeroUsize;
 
 use anyhow::{Context, Result, bail, ensure};
 use mfc_pool_protocol::WORK_PATH;
+use crate::cpu_hash::Mode as CpuHashMode;
 
 const MAX_CPU_THREADS: usize = 256;
 
@@ -11,12 +12,14 @@ macro_rules! cpu_help {
     ($usage:literal, $temperature:literal) => {
         concat!("\
 Usage: mfc-worker -name NAME -wallet ADDRESS [-pool URL] [-threads COUNT]
-                  [-batch N] [-load PERCENT]", $usage, "
+                  [-cpu-hash auto|sha2|prefix8] [-batch N] [-load PERCENT]", $usage, "
 
   -pool URL       Use wss:// for public pools (default: ws://127.0.0.1:8080/v1/work)
   -name NAME      Worker name displayed by the pool
   -wallet ADDRESS Public MFChain payout address or hex AccountId
   -threads COUNT  Number of CPU mining threads, 1 to 256 (default: 1)
+  -cpu-hash MODE  auto (default) selects sha2 with SHA acceleration, otherwise
+                  prefix8. Use sha2 or prefix8 to force either implementation.
   -batch N        Nonces per thread between stop checks, power of two from
                   64 to 65536 (default: 4096)
   -load PERCENT   Target active time per thread, 1 to 100 percent (default: 100)
@@ -123,6 +126,7 @@ pub struct Arguments {
     pub name: String,
     pub wallet: String,
     pub threads: NonZeroUsize,
+    pub cpu_hash: CpuHashMode,
     pub batch: Option<usize>,
     pub limits: Limits,
     #[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
@@ -183,6 +187,7 @@ impl Arguments {
     fn parse_for(args: impl IntoIterator<Item = String>, gpu: bool) -> Result<Option<Self>> {
         let (mut pool, mut name, mut wallet, mut parallelism) = (None, None, None, None);
         let (mut batch, mut load, mut max_temp) = (None, None, None);
+        let mut cpu_hash = None;
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let slot = match flag.as_str() {
@@ -190,6 +195,7 @@ impl Arguments {
                 "-name" | "--name" => &mut name,
                 "-wallet" | "--wallet" => &mut wallet,
                 "-threads" | "--threads" if !gpu => &mut parallelism,
+                "-cpu-hash" | "--cpu-hash" if !gpu => &mut cpu_hash,
                 "-batch" | "--batch" => &mut batch,
                 "-load" | "--load" => &mut load,
                 "-max-temp" | "--max-temp" if !gpu && cfg!(windows) => &mut max_temp,
@@ -216,6 +222,7 @@ impl Arguments {
             name: name.context("-name is required")?,
             wallet: wallet.context("-wallet is required")?,
             threads,
+            cpu_hash: cpu_hash.as_deref().map(str::parse).transpose()?.unwrap_or_default(),
             batch: parse_batch(batch.as_deref(), gpu)?,
             limits: Limits::parse(load, max_temp, !gpu && cfg!(windows))?,
             #[cfg(any(all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
@@ -390,6 +397,19 @@ mod tests {
     fn cpu(options: &str) -> Result<Arguments> {
         let line = format!("-name rig -wallet account {options}");
         Arguments::parse(line.split_whitespace().map(String::from))?.context("unexpected help")
+    }
+
+    #[test]
+    fn cpu_hash_defaults_to_auto_and_rejects_ambiguous_options() {
+        use crate::cpu_hash::CpuHash;
+        assert_eq!(cpu("").unwrap().cpu_hash, CpuHashMode::Auto);
+        assert_eq!(cpu("--cpu-hash auto").unwrap().cpu_hash, CpuHashMode::Auto);
+        assert_eq!(cpu("-cpu-hash sha2").unwrap().cpu_hash, CpuHashMode::Fixed(CpuHash::Sha2));
+        assert_eq!(cpu("--cpu-hash prefix8").unwrap().cpu_hash, CpuHashMode::Fixed(CpuHash::Prefix8));
+        for option in ["-cpu-hash", "-cpu-hash sha", "-cpu-hash auto --cpu-hash prefix8", "-cpu-hash -load 50"] {
+            assert!(cpu(option).is_err(), "{option}");
+        }
+        assert!(Arguments::parse_for(["-name", "rig", "-wallet", "a", "-cpu-hash", "auto"].map(String::from), true).is_err());
     }
 
     #[test]

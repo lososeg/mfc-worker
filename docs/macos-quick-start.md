@@ -23,6 +23,8 @@ Both workers accept `-load N` to set the target active time per CPU mining threa
 
 Each thread checks for a job change every `4096` nonces by default. To change the interval, set `-batch N` to a power of two from `64` to `65536`.
 
+The CPU worker defaults to `-cpu-hash auto`. It selects `sha2` with hardware SHA support and `prefix8` otherwise. Check the CPU panel for the selection. To compare performance, try `-cpu-hash sha2` and `-cpu-hash prefix8` with the same thread count and load.
+
 ## Metal archive
 
 A Metal-capable GPU is required. The first two commands run offline. The self-test compares GPU 0 with CPU SHA-256.

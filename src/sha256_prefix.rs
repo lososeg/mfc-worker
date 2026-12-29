@@ -47,9 +47,7 @@ fn round(state: &mut [u32; 8], word: u32, k: u32) {
     *state = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
 }
 
-// Only the explicitly selected experimental CPU build uses this path.
-// The protocol and all independent validation keep using sha2.
-#[cfg(any(test, feature = "experimental-cpu-prefix8"))]
+// The protocol and independent GPU validation always use sha2.
 pub(crate) fn prepare(pre_hash: &Hash) -> impl Fn(u64) -> Hash + Copy + use<> {
     let prefix = message_words(pre_hash);
     let initial = prefix_state(prefix);

@@ -132,6 +132,8 @@ def run(args, mode):
                    "-name", "local-replacement-test", "-wallet", "0x" + "11" * 32]
         if args.backend == "cpu":
             command.extend(["-threads", str(args.threads)])
+            if getattr(args, "cpu_hash", None) is not None:
+                command.extend(["-cpu-hash", args.cpu_hash])
         else:
             command.extend(["-device", str(args.device)])
         if args.batch:
@@ -161,11 +163,14 @@ def main():
     parser.add_argument("executable", type=Path)
     parser.add_argument("--backend", choices=("cpu", "amd", "nvidia", "metal"), default="cpu")
     parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--cpu-hash", choices=("auto", "sha2", "prefix8"), help="override the worker's CPU hash mode")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--batch", help="fixed nonce count, or auto for GPU backends")
     parser.add_argument("--load", type=int, help="active time percentage, 1 to 100")
     parser.add_argument("--rounds", type=int, default=3, help="required conclusive replacements")
     args = parser.parse_args()
+    if args.cpu_hash is not None and args.backend != "cpu":
+        parser.error("--cpu-hash requires the CPU backend")
     if args.rounds < 1 or not 1 <= args.threads <= 256:
         parser.error("rounds must be positive and threads must be between 1 and 256")
     if args.batch == "auto" and args.backend == "cpu":

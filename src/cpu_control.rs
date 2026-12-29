@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{args::Limits, control::Pacer, mining::ShareSender};
+use crate::{args::Limits, control::Pacer, cpu_hash::CpuHash, mining::ShareSender};
 #[cfg(windows)]
 use crate::{
     control::{Guard, thermal::State},
@@ -17,6 +17,7 @@ use crate::{
 // thread. Both survive a job replacement or a pool reconnect.
 pub(crate) struct CpuControl {
     pub(crate) batch: usize,
+    pub(crate) hash: CpuHash,
     duty: AtomicU8,
     pacers: Vec<Mutex<Pacer>>,
     #[cfg(windows)]
@@ -24,9 +25,10 @@ pub(crate) struct CpuControl {
 }
 
 impl CpuControl {
-    pub(crate) fn new(threads: usize, batch: usize, limits: Limits) -> Self {
+    pub(crate) fn new(threads: usize, batch: usize, limits: Limits, hash: CpuHash) -> Self {
         Self {
             batch,
+            hash,
             duty: AtomicU8::new(limits.load),
             pacers: (0..threads).map(|_| Mutex::default()).collect(),
             #[cfg(windows)]
@@ -118,7 +120,12 @@ impl CpuControl {
 #[cfg(test)]
 impl Default for CpuControl {
     fn default() -> Self {
-        Self::new(4, crate::args::DEFAULT_CPU_BATCH, Limits::default())
+        Self::new(
+            4,
+            crate::args::DEFAULT_CPU_BATCH,
+            Limits::default(),
+            CpuHash::Sha2,
+        )
     }
 }
 
@@ -146,6 +153,7 @@ mod tests {
                 load: 75,
                 max_temp: Some(85),
             },
+            CpuHash::Sha2,
         );
         let start = Instant::now();
         for (i, (temp, expected)) in [
@@ -199,6 +207,7 @@ mod tests {
                 load: 62,
                 max_temp: None,
             },
+            CpuHash::Sha2,
         );
         let now = Instant::now();
         for sample in [Sensors::default(), reading(now, 110.)] {
@@ -217,6 +226,7 @@ mod tests {
                 load: 2,
                 max_temp: Some(85),
             },
+            CpuHash::Prefix8,
         ));
         let now = Instant::now();
         control.update(reading(now, 86.), now, false);

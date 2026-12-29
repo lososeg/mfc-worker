@@ -14,7 +14,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::{control::Pause, cpu_control::CpuControl};
+use crate::{control::Pause, cpu_control::CpuControl, cpu_hash::CpuHash};
 
 // Share difficulty and the assigned nonce range can change without changing
 // the block. Keep the identity on the job so it cannot survive a disconnect.
@@ -146,10 +146,11 @@ impl MiningJob {
 
         match backend {
             Backend::Cpu { threads, completed, control } => {
-                #[cfg(feature = "experimental-cpu-prefix8")]
-                let digest = crate::sha256_prefix::prepare(&pre_hash);
-                #[cfg(not(feature = "experimental-cpu-prefix8"))]
-                let digest = move |nonce| hash_nonce(&pre_hash, nonce);
+                // Prepare the job once, then dispatch before each lane's nonce loop.
+                let prepared = match control.hash {
+                    CpuHash::Sha2 => None,
+                    CpuHash::Prefix8 => Some(crate::sha256_prefix::prepare(&pre_hash)),
+                };
                 let stride = threads.get() as u64;
                 let end = *range.end();
                 for index in 0..stride {
@@ -162,7 +163,12 @@ impl MiningJob {
                     lanes.push(tokio::task::spawn_blocking(move || {
                         let mut pacer = control.pacer(index as usize);
                         pacer.new_job();
-                        Ok(search(digest, &share_target, start..=end, stride, &completed, &send, &control, &mut pacer))
+                        Ok(match prepared {
+                            Some(digest) => search(digest, &share_target, start..=end, stride,
+                                &completed, &send, &control, &mut pacer),
+                            None => search(|nonce| hash_nonce(&pre_hash, nonce), &share_target, start..=end,
+                                stride, &completed, &send, &control, &mut pacer),
+                        })
                     }));
                 }
             }

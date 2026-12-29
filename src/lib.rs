@@ -32,6 +32,7 @@ mod args;
 mod console;
 mod control;
 mod cpu_control;
+mod cpu_hash;
 mod cpu_telemetry;
 #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
 mod amd;
@@ -40,7 +41,6 @@ mod amd_telemetry;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 mod metal_gpu;
 mod mining;
-#[cfg(any(test, feature = "experimental-cpu-prefix8", feature = "amd-opencl", feature = "nvidia-cuda", feature = "metal-gpu"))]
 mod sha256_prefix;
 #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu"), all(any(windows, target_os = "linux"), feature = "amd-opencl"), all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux"))))]
 mod sha256_job;
@@ -160,10 +160,11 @@ fn worker_headers(worker: &str, wallet: &str) -> Result<HeaderMap> {
 }
 
 async fn run(arguments: args::Arguments) -> Result<()> {
-    let args::Arguments { pool, name: worker, wallet, threads, batch, limits, .. } = arguments;
+    let args::Arguments { pool, name: worker, wallet, threads, cpu_hash, batch, limits, .. } = arguments;
+    let (hash, hash_status) = cpu_hash.detect();
     let completed = Arc::new(AtomicU64::new(0));
     let control = Arc::new(cpu_control::CpuControl::new(
-        threads.get(), batch.context("CPU requires a fixed batch")?, limits,
+        threads.get(), batch.context("CPU requires a fixed batch")?, limits, hash,
     ));
     let backend = Backend::Cpu { threads, completed: completed.clone(), control: control.clone() };
     let uri = pool_uri(&pool)?;
@@ -181,6 +182,7 @@ async fn run(arguments: args::Arguments) -> Result<()> {
         })];
         let rate = hashrate.sample(now, completed.load(Ordering::Relaxed));
         let mut panel = cpu_panel(&worker, threads.get(), &stats, *sensors.borrow(), now, rate);
+        panel.push(hash_status.clone());
         control.append_status(&mut panel);
         (active, panel)
     }).context("could not start the console thread")?;

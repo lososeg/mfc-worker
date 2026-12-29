@@ -13,6 +13,10 @@ mfc-worker CPU for Windows x64
 The executable runs without Rust or Docker. Set -threads to choose how many
 CPU threads to use. The default is 1. Only a public wallet address is required.
 
+The default -cpu-hash auto selects sha2 when SHA-NI is available and
+prefix8 otherwise. The CPU panel shows the selection. Use -cpu-hash sha2
+or -cpu-hash prefix8 to choose manually.
+
 Each thread checks for a job change every 4096 nonces by default. To change
 the interval, set -batch N to a power of two from 64 to 65536. Use -load N
 to set the target active time per thread from 1 to 100% (default 100%).

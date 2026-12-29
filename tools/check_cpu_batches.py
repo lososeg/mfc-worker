@@ -75,6 +75,8 @@ def run(args, batch, trial):
                    "-pool", f"ws://127.0.0.1:{listener.getsockname()[1]}/v1/work",
                    "-name", "local-cpu-test", "-wallet", "0x" + "11" * 32,
                    "-threads", str(args.threads), "-batch", str(batch), "-load", str(args.load)]
+        if getattr(args, "cpu_hash", None) is not None:
+            command.extend(["-cpu-hash", args.cpu_hash])
         try:
             env = dict(os.environ, MFC_CPU_TIMINGS="1")
             with subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env) as process:
@@ -104,6 +106,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
     parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--cpu-hash", choices=("auto", "sha2", "prefix8"), help="override the worker's CPU hash mode")
     parser.add_argument("--load", type=int, default=100)
     parser.add_argument("--batches", type=int, nargs="+", default=[1 << n for n in range(8, 15)])
     parser.add_argument("--trials", type=int, default=3)
@@ -124,7 +127,7 @@ def main():
     if args.log_dir:
         args.log_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"CPU threads={args.threads} load={args.load}% default temperature policy, "
+    print(f"CPU threads={args.threads} hash={args.cpu_hash or 'default'} load={args.load}% default temperature policy, "
           f"warmup={args.warmup}s speed={args.seconds}s switches={args.switches} trials={args.trials}")
     print("Latency measures replacement send to old job_stats on loopback.", flush=True)
     rates = {n: [] for n in args.batches}

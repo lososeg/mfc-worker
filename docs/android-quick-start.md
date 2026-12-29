@@ -23,6 +23,8 @@ After connecting, the worker shows the block height and job size. Each completed
 
 The panel at the bottom of Termux shows available CPU temperature, clock speed, usage, and memory readings. Battery temperature and charge are displayed separately. `Thermal` shows the thermal status reported by Android. When a reading is unavailable or Termux lacks access to it, the worker displays `N/A` and keeps running. When output is redirected, the worker logs a plain-text summary roughly every 10 seconds.
 
+The default `-cpu-hash auto` uses `sha2` when the device reports ARM SHA2 support and `prefix8` otherwise. The CPU panel shows the selection. Use `-cpu-hash sha2` or `-cpu-hash prefix8` to choose manually.
+
 ## Build on Windows
 
 Install Android NDK r27d (`27.3.13750724`). If you installed it through the Android SDK, adjust the SDK path below as needed. Run the commands from the repository root. The build was tested with Rust `1.100.1`. It targets Android API level 21 and aligns ELF segments to 16 KiB. Verify compatibility on your phone. [Android NDK r27d](https://github.com/android/ndk/releases/tag/r27d) · [Build with the NDK](https://developer.android.com/ndk/guides/other_build_systems) · [ELF alignment](https://developer.android.com/guide/practices/page-sizes#compile-r27) · [Rust Android targets](https://doc.rust-lang.org/rustc/platform-support/android.html)

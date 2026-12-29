@@ -39,6 +39,18 @@ All workers accept `-batch` and `-load`. Update pre-release scripts to use these
 
 Each GPU tunes independently with `-batch auto`. The tuner looks for the smallest size reaching 98% of the best eligible rate with a p95 cycle time of at most 10 ms. A fixed batch needs four bytes per nonce for GPU result offsets (32 MiB at the default). Large sizes can exceed device memory or delay job changes.
 
+## CPU hash selection
+
+Every CPU worker includes both SHA-256 implementations. The worker chooses one at startup and shows the selection, automatic or manual mode, and hardware support in the CPU panel. All threads use the same implementation across job changes and reconnects.
+
+| Option | Behavior |
+|---|---|
+| `-cpu-hash auto` (default) | Use `sha2` when SHA-NI on x64 or SHA2 on ARM64 is available. Otherwise use `prefix8`. |
+| `-cpu-hash sha2` | Use the RustCrypto `sha2` library. It falls back to software on CPUs without hardware support. |
+| `-cpu-hash prefix8` | Compute the first eight rounds once per job and share the state across CPU threads. |
+
+All three modes produce the same full SHA-256 digest. GPU workers and the protocol continue to verify results with `sha2`. The former `experimental-cpu-prefix8` build feature has been replaced by the runtime option.
+
 ## Windows x64, CPU
 
 To verify the archive, run this command in the download folder. Compare `Hash` with the first 64 characters in the `.sha256` file, ignoring letter case.
@@ -69,20 +81,19 @@ The worker polls about once a second. A generic ACPI zone is displayed separatel
 
 To compare CPU batch sizes on a local test pool, run `python -B tools/check_cpu_batches.py target/release/mfc-worker.exe --threads 8`. The script reports throughput and the delay from sending a replacement to receiving the old job's statistics. Use `--log-dir` to save individual worker logs.
 
-### Experimental CPU build
+### Compare CPU hash modes locally
 
-The default CPU worker uses `sha2`. The opt-in `experimental-cpu-prefix8` feature computes the first eight SHA-256 rounds once per job and shares the result across mining threads. The protocol and the independent CPU check of GPU results keep using `sha2`. Performance depends on the processor, including hardware SHA support.
-
-Build both versions in separate directories and check them against a local test pool on Windows.
+Use a single release executable with a local test pool. Repeat the measurements in a different order to check how much warm-up or other CPU activity affects the results.
 
 ```powershell
 cargo build --locked --release --bin mfc-worker
-cargo build --locked --release --bin mfc-worker --features experimental-cpu-prefix8 --target-dir target/cpu-prefix8
-python -B tools/check_worker_pow.py target/release/mfc-worker.exe --threads 8
-python -B tools/check_worker_pow.py target/cpu-prefix8/release/mfc-worker.exe --threads 8
+$worker = 'target/release/mfc-worker.exe'
+foreach ($mode in 'sha2', 'prefix8', 'auto') {
+    python -B tools/check_worker_pow.py $worker --threads 8 --cpu-hash $mode
+    python -B tools/check_worker_replacement.py $worker --threads 8 --cpu-hash $mode --rounds 10
+    python -B tools/check_cpu_batches.py $worker --threads 8 --cpu-hash $mode --batches 4096 --load 100 --seconds 60 --trials 1
+}
 ```
-
-For a paired speed comparison, run `tools/check_cpu_batches.py` once per executable with `--threads 8 --load 100 --batches 4096 --seconds 60 --trials 1`. Alternate the order between pairs.
 
 ## Linux x64
 

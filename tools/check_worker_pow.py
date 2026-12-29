@@ -160,6 +160,8 @@ def check_fixtures(server):
 def launch_command(exe, args, port, stack):
     flags = ["-pool", f"ws://127.0.0.1:{port}/v1/work", "-name", "local-pow-test", "-wallet", "0x" + "11" * 32]
     flags += ["-threads", str(args.threads)] if args.backend == "cpu" else ["-device", str(args.device)]
+    if getattr(args, "cpu_hash", None) is not None:
+        flags.extend(["-cpu-hash", args.cpu_hash])
     if not args.adb:
         return [str(exe), *flags]
 
@@ -194,9 +196,12 @@ def main():
     parser.add_argument("executable", type=Path)
     parser.add_argument("--backend", choices=("cpu", "amd", "nvidia", "metal"), default="cpu")
     parser.add_argument("--threads", type=int, default=2, help="CPU worker threads (default: 2)")
+    parser.add_argument("--cpu-hash", choices=("auto", "sha2", "prefix8"), help="override the worker's CPU hash mode")
     parser.add_argument("--device", type=int, default=0, help="GPU index")
     parser.add_argument("--adb", metavar="SERIAL", help="run an Android executable on this ADB device")
     args = parser.parse_args()
+    if args.cpu_hash is not None and args.backend != "cpu":
+        parser.error("--cpu-hash requires the CPU backend")
     if not 1 <= args.threads <= 256:
         parser.error("threads must be 1..256")
     exe = args.executable.resolve(strict=True)

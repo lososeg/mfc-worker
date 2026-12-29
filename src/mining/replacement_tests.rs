@@ -118,11 +118,18 @@ pub(crate) async fn check_queued_solution(backend: &Backend) {
 
 #[tokio::test]
 async fn cpu_preserves_queued_block_and_counts_each_lane_once() {
-    for threads in [1, 4] {
+    for (threads, hash) in [
+        (1, CpuHash::Sha2),
+        (4, CpuHash::Sha2),
+        (1, CpuHash::Prefix8),
+        (4, CpuHash::Prefix8),
+    ] {
         let completed = Arc::new(AtomicU64::new(0));
+        let mut control = CpuControl::default();
+        control.hash = hash;
         check_queued_solution(&Backend::Cpu {
             threads: NonZeroUsize::new(threads).unwrap(),
-            control: Arc::default(),
+            control: Arc::new(control),
             completed: completed.clone(),
         })
         .await;
