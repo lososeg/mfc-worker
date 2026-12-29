@@ -3,10 +3,13 @@ use metal::{
     Buffer, CommandQueue, CompileOptions, ComputePipelineState, Device, DeviceRef, MTLBuffer,
     MTLCommandBufferStatus, MTLResourceOptions, MTLSize, foreign_types::ForeignType,
 };
-use mfc_pool_protocol::pow::{Hash, hash_nonce};
+use mfc_pool_protocol::pow::Hash;
 use objc::{msg_send, rc::autoreleasepool, sel, sel_impl};
 
-use crate::{gpu_batch::{Driver, Miner}, tuning::{DEFAULT_BATCH, MIN_BATCH}};
+use crate::{gpu_batch::{Driver, Miner}, sha256_job, tuning::DEFAULT_BATCH};
+
+// The per-batch start nonce (low/high) and count follow the common job.
+const METAL_WORDS: usize = sha256_job::WORD_COUNT + 3;
 
 #[derive(Clone)]
 pub(crate) struct GpuDevice {
@@ -43,7 +46,7 @@ pub(crate) struct Metal {
     device: Device,
     queue: CommandQueue,
     pipeline: ComputePipelineState,
-    job: [u32; 19],
+    job: [u32; METAL_WORDS],
     found: Buffer,
     offsets: Option<Buffer>,
 }
@@ -83,7 +86,7 @@ impl GpuMiner {
                 device: gpu.device.clone(),
                 queue: device.new_command_queue(),
                 pipeline,
-                job: [0; 19],
+                job: [0; METAL_WORDS],
                 found: shared_buffer(device, 4)?,
                 offsets: None,
             };
@@ -94,9 +97,7 @@ impl GpuMiner {
 
 impl Driver for Metal {
     fn set_job(&mut self, pre_hash: &Hash, target: &Hash) -> Result<()> {
-        for (word, bytes) in self.job.iter_mut().zip(pre_hash.chunks_exact(4).chain(target.chunks_exact(4))) {
-            *word = u32::from_be_bytes(bytes.try_into().expect("four-byte SHA-256 word"));
-        }
+        self.job[..sha256_job::WORD_COUNT].copy_from_slice(&sha256_job::words(pre_hash, target));
         Ok(())
     }
 
@@ -112,7 +113,7 @@ impl Driver for Metal {
         let offsets = self.offsets.as_ref().context("missing Metal result buffer")?;
         let capacity = offsets.length() as usize / size_of::<u32>();
         ensure!((1..=capacity).contains(&count), "invalid Metal batch length");
-        self.job[16..].copy_from_slice(&[first as u32, (first >> 32) as u32, count as u32]);
+        self.job[sha256_job::WORD_COUNT..].copy_from_slice(&[first as u32, (first >> 32) as u32, count as u32]);
         // The previous dispatch completed synchronously. Only this miner owns the buffers.
         let counter = self.found.contents().cast::<u32>();
         unsafe { counter.write(0) };
@@ -145,26 +146,10 @@ impl Driver for Metal {
 
 pub(crate) fn self_test() -> Result<()> {
     let mut gpu = GpuMiner::new(0)?;
-    let pre_hash = core::array::from_fn(|i| (i as u8).wrapping_mul(29));
-    let mut sparse = [u8::MAX; 32];
-    sparse[0] = 0;
-    let boundary = 0x0102_0304_0506_0708;
-    let cases = [
-        (0, MIN_BATCH, sparse),
-        (u64::from(u32::MAX) - 511, 1_031, sparse),
-        (u64::MAX - 129, 130, [u8::MAX; 32]),
-        (boundary, 1, hash_nonce(&pre_hash, boundary)),
-    ];
-    for (first, count, target) in cases {
-        gpu.driver.set_job(&pre_hash, &target)?;
-        let mut found = gpu.driver.batch(first, count, || {})?.to_vec();
-        found.sort_unstable();
-        let expected: Vec<_> = (0..count as u32)
-            .filter(|&offset| hash_nonce(&pre_hash, first + u64::from(offset)) <= target)
-            .collect();
-        ensure!(found == expected, "Metal SHA-256 did not match CPU results at nonce {first}");
-    }
-    let hashes: usize = cases.iter().map(|(_, count, _)| count).sum();
+    let hashes = sha256_job::self_test(|prefix, target, first, count| {
+        gpu.driver.set_job(prefix, target)?;
+        Ok(gpu.driver.batch(first, count, || {})?.to_vec())
+    })?;
     println!("{}: Metal and CPU results match for {hashes} nonces", gpu.driver.name);
     Ok(())
 }

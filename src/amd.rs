@@ -6,7 +6,9 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, ensure};
-use mfc_pool_protocol::pow::{Hash, hash_nonce};
+use mfc_pool_protocol::pow::Hash;
+#[cfg(test)]
+use mfc_pool_protocol::pow::hash_nonce;
 use opencl3::{
     command_queue::CommandQueue,
     context::Context,
@@ -20,8 +22,8 @@ use opencl3::{
 };
 use tokio::sync::mpsc;
 
-mod job;
 mod speed;
+use crate::sha256_job as job;
 use crate::control::{self, Pause};
 #[cfg(windows)]
 pub(crate) use crate::control::thermal::{State as ThermalState, NO_TEMPERATURE};
@@ -440,28 +442,11 @@ impl GpuMiner {
 
 pub(crate) fn self_test() -> Result<()> {
     let mut gpu = GpuMiner::new(0)?;
-    let pre_hash = core::array::from_fn(|i| (i as u8).wrapping_mul(29));
-    let mut sparse = [u8::MAX; 32];
-    sparse[0] = 0;
-    let boundary = 0x0102_0304_0506_0708;
-    // Change the prefix without changing the target, then return to the first job.
-    let cases = [
-        (pre_hash, 0, MIN_BATCH, sparse),
-        ([0; 32], u64::from(u32::MAX) - 511, 1_031, sparse),
-        ([255; 32], u64::MAX - 129, 130, [u8::MAX; 32]),
-        (pre_hash, boundary, 1, hash_nonce(&pre_hash, boundary)),
-    ];
-    for (pre_hash, first, count, target) in cases {
-        gpu.set_work(&pre_hash, &target)?;
+    let hashes = job::self_test(|prefix, target, first, count| {
+        gpu.set_work(prefix, target)?;
         gpu.batch(first, count)?;
-        let mut found = gpu.results.clone();
-        found.sort_unstable();
-        let expected: Vec<_> = (0..count as u32)
-            .filter(|&offset| hash_nonce(&pre_hash, first + u64::from(offset)) <= target)
-            .collect();
-        ensure!(found == expected, "AMD SHA-256 did not match CPU results at nonce {first}");
-    }
-    let hashes: usize = cases.iter().map(|(_, _, count, _)| count).sum();
+        Ok(gpu.results.clone())
+    })?;
     println!("{}: OpenCL and CPU results match for {hashes} nonces", gpu.name());
     Ok(())
 }

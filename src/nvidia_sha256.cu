@@ -19,10 +19,10 @@ __device__ __forceinline__ uint32_t rotateRight(uint32_t value, uint32_t bits) {
     return (value >> bits) | (value << (32 - bits));
 }
 
-__device__ __forceinline__ void hashNonce(const uint32_t* preHash, uint64_t nonce, uint32_t* digest) {
+__device__ __forceinline__ void hashNonce(const uint32_t* job, uint64_t nonce, uint32_t* digest) {
     uint32_t words[64];
 #pragma unroll
-    for (int index = 0; index < 8; ++index) words[index] = preHash[index];
+    for (int index = 0; index < 8; ++index) words[index] = job[index];
     words[8] = __byte_perm(static_cast<uint32_t>(nonce), 0, 0x0123);
     words[9] = __byte_perm(static_cast<uint32_t>(nonce >> 32), 0, 0x0123);
     words[10] = 0x80000000;
@@ -37,16 +37,11 @@ __device__ __forceinline__ void hashNonce(const uint32_t* preHash, uint64_t nonc
         const uint32_t s1 = rotateRight(y, 17) ^ rotateRight(y, 19) ^ (y >> 10);
         words[index] = words[index - 16] + s0 + words[index - 7] + s1;
     }
-    uint32_t a = 0x6a09e667;
-    uint32_t b = 0xbb67ae85;
-    uint32_t c = 0x3c6ef372;
-    uint32_t d = 0xa54ff53a;
-    uint32_t e = 0x510e527f;
-    uint32_t f = 0x9b05688c;
-    uint32_t g = 0x1f83d9ab;
-    uint32_t h = 0x5be0cd19;
+    // Resume after the eight rounds shared by all nonces in this job.
+    uint32_t a = job[16], b = job[17], c = job[18], d = job[19];
+    uint32_t e = job[20], f = job[21], g = job[22], h = job[23];
 #pragma unroll
-    for (int index = 0; index < 64; ++index) {
+    for (int index = 8; index < 64; ++index) {
         const uint32_t s1 = rotateRight(e, 6) ^ rotateRight(e, 11) ^ rotateRight(e, 25);
         const uint32_t choice = (e & f) ^ (~e & g);
         const uint32_t first = h + s1 + choice + SHA256_K[index] + words[index];

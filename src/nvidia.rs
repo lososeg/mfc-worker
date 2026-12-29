@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::{
     gpu_batch::{Driver, Miner},
+    sha256_job,
     tuning::DEFAULT_BATCH,
 };
 use anyhow::{Context, Result, ensure};
@@ -11,7 +12,7 @@ use cudarc::{
     },
     nvrtc::Ptx,
 };
-use mfc_pool_protocol::pow::{Hash, hash_nonce};
+use mfc_pool_protocol::pow::Hash;
 
 const THREADS: u32 = 128;
 
@@ -117,7 +118,7 @@ impl GpuMiner {
         let max = free.min(total / 2) / size_of::<u32>();
         let driver = Cuda {
             function: module.load_function("mineShares")?,
-            job: stream.alloc_zeros(16)?,
+            job: stream.alloc_zeros(sha256_job::WORD_COUNT)?,
             found: stream.alloc_zeros(1)?,
             offsets: None,
             host_offsets: Vec::new(),
@@ -129,12 +130,7 @@ impl GpuMiner {
 
 impl Driver for Cuda {
     fn set_job(&mut self, pre_hash: &Hash, target: &Hash) -> Result<()> {
-        // Both hashes use the same big-endian word order as SHA-256 in the kernel.
-        let words: [u32; 16] = std::array::from_fn(|index| {
-            let bytes = if index < 8 { pre_hash } else { target };
-            let start = index % 8 * 4;
-            u32::from_be_bytes(bytes[start..start + 4].try_into().unwrap())
-        });
+        let words = sha256_job::words(pre_hash, target);
         self.stream.memcpy_htod(&words, &mut self.job)?;
         self.stream.synchronize()?;
         Ok(())
@@ -202,20 +198,10 @@ impl Driver for Cuda {
 pub(crate) fn self_test() -> Result<()> {
     let devices = inventory()?;
     let mut miner = GpuMiner::from_device(&devices[0])?;
-    // Test an unaligned grid at the high end of the nonce space. The last
-    // nonce's digest is also used as a target to check inclusive comparison.
-    let pre_hash = std::array::from_fn(|index| index as u8);
-    let count = 515_u32;
-    let first = u64::MAX - u64::from(count - 1);
-    for target in [[0; 32], hash_nonce(&pre_hash, u64::MAX), [u8::MAX; 32]] {
-        miner.driver.set_job(&pre_hash, &target)?;
-        let mut actual = miner.driver.batch(first, count as usize, || {})?.to_vec();
-        actual.sort_unstable();
-        let expected: Vec<_> = (0..count)
-            .filter(|&offset| hash_nonce(&pre_hash, first + u64::from(offset)) <= target)
-            .collect();
-        ensure!(actual == expected, "CUDA matches differ from CPU SHA-256");
-    }
-    println!("CUDA SHA-256 self-test passed on {}", devices[0].name);
+    let hashes = sha256_job::self_test(|prefix, target, first, count| {
+        miner.driver.set_job(prefix, target)?;
+        Ok(miner.driver.batch(first, count, || {})?.to_vec())
+    })?;
+    println!("CUDA SHA-256 self-test passed on {} for {hashes} nonces", devices[0].name);
     Ok(())
 }

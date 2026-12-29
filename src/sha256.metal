@@ -25,9 +25,10 @@ kernel void search_nonces(constant uint *job [[buffer(0)]],
                           device atomic_uint *found [[buffer(1)]],
                           device uint *offsets [[buffer(2)]],
                           uint offset [[thread_position_in_grid]]) {
-    if (offset >= job[18]) return;
-    const uint low = job[16] + offset;
-    const uint high = job[17] + uint(low < job[16]);
+    // The final three words are updated for each dispatch.
+    if (offset >= job[26]) return;
+    const uint low = job[24] + offset;
+    const uint high = job[25] + uint(low < job[24]);
 
     // SHA-256 consumes big-endian words. The protocol appends a little-endian nonce.
     uint words[16];
@@ -38,9 +39,10 @@ kernel void search_nonces(constant uint *job [[buffer(0)]],
     for (uint i = 11; i < 15; ++i) words[i] = 0;
     words[15] = 320u;
 
-    uint a = 0x6a09e667, b = 0xbb67ae85, c = 0x3c6ef372, d = 0xa54ff53a;
-    uint e = 0x510e527f, f = 0x9b05688c, g = 0x1f83d9ab, h = 0x5be0cd19;
-    for (uint i = 0; i < 64; ++i) {
+    // The first eight rounds depend only on the job prefix.
+    uint a = job[16], b = job[17], c = job[18], d = job[19];
+    uint e = job[20], f = job[21], g = job[22], h = job[23];
+    for (uint i = 8; i < 64; ++i) {
         const uint index = i & 15u;
         if (i >= 16) {
             const uint x = words[(i + 1) & 15u];

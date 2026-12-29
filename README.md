@@ -191,9 +191,9 @@ On a Radeon RX 480 8 GiB with OpenCL driver 3444.0, the Windows x64 release buil
 
 The card reached 87 °C during the continuous test series. Raising the selection limit to 50–1000 ms yielded medians of 918–941 MH/s under continuous load. These measurements exclude pool communication. On a separate loopback test, p95 from receiving a new job to calling OpenCL was 6.65 ms across 60 job changes with automatic batch selection enabled. The new AMD modes still need build and hardware verification on Linux.
 
-### Check AMD results against the CPU
+### Check GPU results against the CPU
 
-The AMD worker computes the first eight SHA-256 rounds once per job on the CPU. The GPU resumes from that state for every nonce and checks all 256 target bits. The worker verifies returned nonces on the CPU.
+The AMD, NVIDIA and Metal workers compute the first eight SHA-256 rounds once per job on the CPU. Each GPU resumes from that state for every nonce and checks the full 256-bit target. The worker verifies returned nonces on the CPU. Use `-self-test` to compare results on the first GPU with CPU SHA-256 across prefix changes, target changes and nonce boundaries.
 
 Run `cargo test --release --features amd-opencl --lib -- --ignored --test-threads=1` on an AMD machine to check changes to each byte of `preHash`, target-only updates, large batches and partial ranges. Run `python tools/check_amd_switch.py target/release/mfc-worker-amd.exe` on Windows to exercise job replacements, idle, reconnects and range exhaustion on a loopback server. On Linux use `python3` and omit `.exe`. The script enables `MFC_AMD_TIMINGS=1` for the test process to measure the time from receiving a job to calling OpenCL for its first dispatch. It measures the wait for a new range separately.
 

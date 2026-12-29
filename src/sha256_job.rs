@@ -1,6 +1,7 @@
-use mfc_pool_protocol::pow::Hash;
+use anyhow::{Result, ensure};
+use mfc_pool_protocol::pow::{Hash, hash_nonce};
 
-// OpenCL reads eight big-endian message words, eight target words, then a..h.
+// All three GPU kernels read the same 24 words: preHash, target, then a..h.
 pub(super) const WORD_COUNT: usize = 24;
 
 pub(super) fn words(pre_hash: &Hash, target: &Hash) -> [u32; WORD_COUNT] {
@@ -45,9 +46,58 @@ fn prefix_state(prefix: [u32; 8]) -> [u32; 8] {
     state
 }
 
+// Exercise the same prefix changes and boundary cases through each real driver.
+pub(super) fn self_test(
+    mut run: impl FnMut(&Hash, &Hash, u64, usize) -> Result<Vec<u32>>,
+) -> Result<usize> {
+    let prefix = core::array::from_fn(|i| (i as u8).wrapping_mul(29));
+    let mut sparse = [u8::MAX; 32];
+    sparse[0] = 0;
+    let boundary = 0x0102_0304_0506_0708;
+    let tail = u64::MAX - 514;
+    let cases = [
+        (prefix, 0, crate::tuning::MIN_BATCH, sparse),
+        ([0; 32], u64::from(u32::MAX) - 511, 1_031, sparse),
+        ([255; 32], u64::MAX - 129, 130, [255; 32]),
+        (prefix, boundary, 1, hash_nonce(&prefix, boundary)),
+        (prefix, tail, 515, [0; 32]),
+        (prefix, tail, 515, hash_nonce(&prefix, u64::MAX)),
+        (prefix, tail, 515, [255; 32]),
+    ];
+    let mut hashes = 0;
+    for (pre_hash, first, count, target) in cases {
+        let mut found = run(&pre_hash, &target, first, count)?;
+        found.sort_unstable();
+        let expected: Vec<_> = (0..count as u32)
+            .filter(|&offset| hash_nonce(&pre_hash, first + u64::from(offset)) <= target)
+            .collect();
+        ensure!(
+            found == expected,
+            "GPU SHA-256 did not match CPU results at nonce {first}"
+        );
+        hashes += count;
+    }
+    Ok(hashes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_test_rejects_a_stale_prefix_even_when_the_target_is_unchanged() {
+        let mut first_job = None;
+        let mut calls = 0;
+        let result = self_test(|prefix, target, first, count| {
+            calls += 1;
+            let stale = first_job.get_or_insert(*prefix);
+            Ok((0..count as u32)
+                .filter(|&offset| hash_nonce(stale, first + u64::from(offset)) <= *target)
+                .collect())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
+    }
 
     #[test]
     fn job_contains_the_original_prefix_target_and_round_eight_state() {
