@@ -35,3 +35,5 @@ git push --atomic origin master refs/tags/amd-windows-x64-v0.7.1
 ```
 
 For a group release, include each selected tag in the same push. Versions may differ. To publish tags added to an existing `master` tip, push the tags and run **Build worker release archives** manually on `master` with their space-separated names in the `tags` field. The same field supports retrying unpublished builds only. An empty manual selection runs development checks. The workflow verifies the tag, notes, target, executable version, archive contents and checksum. Published releases are immutable. Correct mistakes with a higher version.
+
+If macOS runners are unavailable, select `macos-15-intel` for a manual retry. The workflow runs native tests on the matching architecture and checks the other architecture by cross-compilation. After changes limited to this guide and the release workflow, set `retry_commit` to the full original commit SHA to rebuild the missing tags from their exact sources. The workflow checks ancestry and refuses source changes. Leave published tags untouched.

@@ -8,9 +8,19 @@ on:
   workflow_dispatch:
     inputs:
       tags:
-        description: 'Space-separated annotated release tags at master HEAD. Leave blank to build all without publishing.'
+        description: 'Space-separated annotated release tags at the selected commit. Leave blank to build all without publishing.'
         required: false
         type: string
+      retry_commit:
+        description: 'Optional full commit SHA for retrying a release after workflow-only changes on master.'
+        required: false
+        type: string
+      macos_runner:
+        description: 'macOS runner for this build. Both runners can cross-compile the other architecture.'
+        type: choice
+        options:
+          - macos-15
+          - macos-15-intel
 
 permissions:
   contents: read
@@ -19,6 +29,7 @@ jobs:
   plan:
     runs-on: ubuntu-24.04
     outputs:
+      source: ${{ steps.source.outputs.sha }}
       matrix: ${{ steps.workers.outputs.matrix }}
       publish: ${{ steps.workers.outputs.publish }}
     steps:
@@ -26,6 +37,21 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Pin every build and tag check to the same source commit
+        id: source
+        env:
+          RETRY_COMMIT: ${{ inputs.retry_commit }}
+          RELEASE_TAGS: ${{ inputs.tags }}
+        shell: bash
+        run: |
+          if [[ -n "$RETRY_COMMIT" ]]; then
+            [[ "$GITHUB_REF" == refs/heads/master && -n "$RELEASE_TAGS" ]]
+            [[ "$RETRY_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+            git merge-base --is-ancestor "$RETRY_COMMIT" HEAD
+            git diff --exit-code --quiet "$RETRY_COMMIT" HEAD -- . ':(exclude).github/workflows/windows-x64.yml' ':(exclude)docs/releases.md'
+            git checkout --detach "$RETRY_COMMIT"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Test release selection and packaging
         run: python3 -B -m unittest discover -s tools -p 'test_worker_release.py'
       - name: Validate annotated tags and select workers
@@ -41,7 +67,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.system == 'macos' && inputs.macos_runner == 'macos-15-intel' && 'macos-15-intel' || matrix.runner }}
     env:
       MFC_WORKER_TAG: ${{ matrix.tag }}
       CHANNEL: ${{ matrix.channel }}
@@ -56,6 +82,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ needs.plan.outputs.source }}
           persist-credentials: false
 
       - name: Link Windows runtime statically
@@ -146,8 +173,10 @@ jobs:
           args=(--locked --target "$TARGET")
           if [[ -n "$FEATURE" ]]; then args+=(--features "$FEATURE"); fi
           test_args=()
-          if [[ "$RUNNER_OS" == macOS && "$ARCH" == x64 && "$(uname -m)" != x86_64 ]]; then
-            test_args+=(--no-run)
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            mach=arm64
+            if [[ "$ARCH" == x64 ]]; then mach=x86_64; fi
+            if [[ "$(uname -m)" != "$mach" ]]; then test_args+=(--no-run); fi
           fi
           cargo test --workspace --lib "${args[@]}" "${test_args[@]}"
           cargo build --release "${args[@]}" --bin "$BIN"
@@ -217,6 +246,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ needs.plan.outputs.source }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
