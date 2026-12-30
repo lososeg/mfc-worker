@@ -8,6 +8,10 @@ const MAX_CPU_THREADS: usize = 256;
 
 pub(crate) const DEFAULT_CPU_BATCH: usize = 4096;
 
+pub(crate) fn version_requested(command: &[String]) -> bool {
+    matches!(command, [flag] if matches!(flag.as_str(), "-version" | "--version"))
+}
+
 macro_rules! cpu_help {
     ($usage:literal, $temperature:literal) => {
         concat!("\
@@ -23,7 +27,8 @@ Usage: mfc-worker -name NAME -wallet ADDRESS [-pool URL] [-threads COUNT]
   -batch N        Nonces per thread between stop checks, power of two from
                   64 to 65536 (default: 4096)
   -load PERCENT   Target active time per thread, 1 to 100 percent (default: 100)
-", $temperature, "  -help, -h       Show this help
+", $temperature, "  -version        Show the build version and exit
+  -help, -h       Show this help
 
 Double-dash option names are also accepted.
 ")
@@ -56,6 +61,7 @@ Usage: mfc-worker-metal -name NAME -wallet ADDRESS [-pool URL] [-device LIST]
   -load PERCENT   Target active time per GPU, 1 to 100 percent (default: 100)
   -list-devices   List Metal GPUs
   -self-test      Verify GPU #0 against CPU SHA-256 without connecting to a pool
+  -version        Show the build version and exit
   -help, -h       Show this help
 
 Double-dash option names are also accepted.
@@ -89,6 +95,7 @@ Usage: mfc-worker-amd -name NAME -wallet ADDRESS [-pool URL] [-device LIST] [-ba
   -list-devices   List AMD OpenCL GPUs
   -self-test      Verify GPU #0 against CPU SHA-256 without connecting to a pool
   -speed-test     Measure selected GPUs locally without a pool or wallet
+  -version        Show the build version and exit
   -help, -h       Show this help
 
 Speed test only:
@@ -116,6 +123,7 @@ Usage: mfc-worker-nvidia -name NAME -wallet ADDRESS [-pool URL] [-device LIST]
   -load PERCENT   Target active time per GPU, 1 to 100 percent (default: 100)
   -list-devices   List visible CUDA devices and their compute capability
   -self-test      Verify GPU #0 against CPU SHA-256 without connecting to a pool
+  -version        Show the build version and exit
   -help, -h       Show this help
 
 Double-dash option names are also accepted.
@@ -371,6 +379,17 @@ pub(crate) fn parse_amd(command: Vec<String>) -> Result<Option<AmdCommand>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_is_a_standalone_command_without_pool_credentials() {
+        for flag in ["-version", "--version"] {
+            assert!(version_requested(&[flag.into()]));
+            assert!(!version_requested(&[flag.into(), "-threads".into(), "2".into()]));
+        }
+        assert!(!version_requested(&[]));
+        assert!(!version_requested(&["-help".into()]));
+        assert!(HELP.contains("-version"));
+    }
 
     #[test]
     fn accepts_single_and_double_dash_options() {

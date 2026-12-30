@@ -3,26 +3,68 @@ name: Build worker release archives
 on:
   push:
     branches: [master]
-    tags: ['v*']
   pull_request:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      tags:
+        description: 'Space-separated annotated release tags at master HEAD. Leave blank to build all without publishing.'
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  windows:
-    runs-on: windows-2025
-    env:
-      RUSTFLAGS: '-C target-feature=+crt-static'
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.workers.outputs.matrix }}
+      publish: ${{ steps.workers.outputs.publish }}
     steps:
-      - name: Check out sources
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test release selection and packaging
+        run: python3 -B -m unittest discover -s tools -p 'test_worker_release.py'
+      - name: Validate annotated tags and select workers
+        id: workers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAGS: ${{ inputs.tags }}
+        run: python3 -B tools/worker_release.py plan
+
+  build:
+    needs: plan
+    name: Build ${{ matrix.channel }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      MFC_WORKER_TAG: ${{ matrix.tag }}
+      CHANNEL: ${{ matrix.channel }}
+      TARGET: ${{ matrix.target }}
+      BIN: ${{ matrix.binary }}
+      EXE: ${{ matrix.executable }}
+      FEATURE: ${{ matrix.feature }}
+      ARCH: ${{ matrix.arch }}
+      NDK_VERSION: '27.3.13750724'
+      RUST_VERSION: '1.100.1'
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
-      - name: Set up CUDA 12.4 NVRTC
+      - name: Link Windows runtime statically
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo 'RUSTFLAGS=-C target-feature=+crt-static' >> "$GITHUB_ENV"
+
+      - name: Set up CUDA 12.4 NVRTC on Windows
+        if: matrix.backend == 'nvidia' && runner.os == 'Windows'
         shell: pwsh
         run: |
           $package = 'cuda_nvrtc-windows-x86_64-12.4.99-archive'
@@ -37,87 +79,8 @@ jobs:
           Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
           Join-Path $env:RUNNER_TEMP "$package/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Test on Windows x64
-        run: cargo test --locked --workspace --features amd-opencl,nvidia-cuda --target x86_64-pc-windows-msvc
-
-      - name: Build CPU, AMD and NVIDIA executables
-        run: cargo build --locked --release --features amd-opencl,nvidia-cuda --bin mfc-worker --bin mfc-worker-amd --bin mfc-worker-nvidia --target x86_64-pc-windows-msvc
-
-      - name: Check that all Windows executables start
-        shell: pwsh
-        run: |
-          ./target/x86_64-pc-windows-msvc/release/mfc-worker.exe -help
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./target/x86_64-pc-windows-msvc/release/mfc-worker-amd.exe -help
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./target/x86_64-pc-windows-msvc/release/mfc-worker-nvidia.exe -help
-
-      - name: Package Windows workers separately
-        shell: pwsh
-        run: |
-          $bin = 'target/x86_64-pc-windows-msvc/release'
-          $packages = @{
-            'mfc-worker-windows-x64.zip' = @("$bin/mfc-worker.exe", 'docs/windows-quick-start.txt')
-            'mfc-worker-amd-windows-x64.zip' = @("$bin/mfc-worker-amd.exe", 'docs/windows-amd-quick-start.txt')
-            'mfc-worker-nvidia-windows-x64.zip' = @("$bin/mfc-worker-nvidia.exe", 'docs/windows-nvidia-quick-start.txt')
-          }
-          foreach ($archive in $packages.Keys) {
-            Compress-Archive -LiteralPath $packages[$archive] -DestinationPath $archive -ErrorAction Stop
-            $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-            Set-Content -LiteralPath "$archive.sha256" -Encoding ascii -NoNewline -Value ("{0}  {1}`n" -f $digest, $archive)
-          }
-
-      - name: Upload Windows CPU ZIP
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: mfc-worker-windows-x64.zip
-          archive: false
-          if-no-files-found: error
-
-      - name: Upload Windows CPU ZIP checksum
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: mfc-worker-windows-x64.zip.sha256
-          archive: false
-          if-no-files-found: error
-
-      - name: Upload Windows AMD ZIP
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: mfc-worker-amd-windows-x64.zip
-          archive: false
-          if-no-files-found: error
-
-      - name: Upload Windows AMD ZIP checksum
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: mfc-worker-amd-windows-x64.zip.sha256
-          archive: false
-          if-no-files-found: error
-
-      - name: Upload Windows NVIDIA ZIP
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: mfc-worker-nvidia-windows-x64.zip
-          archive: false
-          if-no-files-found: error
-
-      - name: Upload Windows NVIDIA ZIP checksum
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: mfc-worker-nvidia-windows-x64.zip.sha256
-          archive: false
-          if-no-files-found: error
-
-  linux:
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Check out sources
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Set up CUDA 12.4 NVRTC
+      - name: Set up CUDA 12.4 NVRTC on Linux
+        if: matrix.backend == 'nvidia' && runner.os == 'Linux'
         shell: bash
         run: |
           package=cuda_nvrtc-linux-x86_64-12.4.99-archive
@@ -130,78 +93,8 @@ jobs:
           tar -xJf "$archive" -C "$RUNNER_TEMP"
           printf 'LD_LIBRARY_PATH=%s\n' "$RUNNER_TEMP/$package/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
-      - name: Test on Linux x64
-        run: cargo test --locked --workspace --features amd-opencl,nvidia-cuda --target x86_64-unknown-linux-gnu
-
-      - name: Build Linux x64 executables
-        run: cargo build --locked --release --features amd-opencl,nvidia-cuda --bin mfc-worker --bin mfc-worker-amd --bin mfc-worker-nvidia --target x86_64-unknown-linux-gnu
-
-      - name: Check and package Linux workers separately
-        shell: bash
-        run: |
-          unset LD_LIBRARY_PATH
-          bin=target/x86_64-unknown-linux-gnu/release
-          for worker in mfc-worker mfc-worker-amd mfc-worker-nvidia; do
-            "$bin/$worker" -help
-            archive="$worker-linux-x64.zip"
-            zip -j "$archive" "$bin/$worker" docs/linux-quick-start.md
-            sha256sum "$archive" > "$archive.sha256"
-          done
-
-      - name: Upload Linux CPU ZIP
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: mfc-worker-linux-x64.zip
-          archive: false
-          if-no-files-found: error
-
-      - name: Upload Linux CPU ZIP checksum
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: mfc-worker-linux-x64.zip.sha256
-          archive: false
-          if-no-files-found: error
-
-      - name: Upload Linux AMD ZIP
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: mfc-worker-amd-linux-x64.zip
-          archive: false
-          if-no-files-found: error
-
-      - name: Upload Linux AMD ZIP checksum
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: mfc-worker-amd-linux-x64.zip.sha256
-          archive: false
-          if-no-files-found: error
-
-      - name: Upload Linux NVIDIA ZIP
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: mfc-worker-nvidia-linux-x64.zip
-          archive: false
-          if-no-files-found: error
-
-      - name: Upload Linux NVIDIA ZIP checksum
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: mfc-worker-nvidia-linux-x64.zip.sha256
-          archive: false
-          if-no-files-found: error
-
-  android:
-    runs-on: ubuntu-24.04
-    env:
-      NDK_VERSION: '27.3.13750724'
-      RUST_VERSION: '1.100.1'
-    steps:
-      - name: Check out sources
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
       - name: Set up Android NDK and Rust
+        if: matrix.system == 'android'
         shell: bash
         run: |
           ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
@@ -211,6 +104,7 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android
 
       - name: Build and verify Android ARM64 executable
+        if: matrix.system == 'android'
         shell: bash
         run: |
           toolchain="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -228,66 +122,14 @@ jobs:
           awk '/^[[:space:]]*LOAD[[:space:]]/ { seen = 1; if ($NF != "0x4000") bad = 1 }
                END { exit (!seen || bad) }' <<< "$headers"
 
-      - name: Package Android ARM64
+      - name: Select macOS architecture
+        if: runner.os == 'macOS'
+        run: rustup target add "$TARGET"
+
+      - name: Check the Metal shader
+        if: matrix.backend == 'metal'
         shell: bash
         run: |
-          archive=mfc-worker-android-arm64.zip
-          zip -j "$archive" target/aarch64-linux-android/release/mfc-worker docs/android-quick-start.md
-          sha256sum "$archive" > "$archive.sha256"
-
-      - name: Upload Android ARM64 ZIP
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: mfc-worker-android-arm64.zip
-          archive: false
-          if-no-files-found: error
-
-      - name: Upload Android ARM64 ZIP checksum
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: mfc-worker-android-arm64.zip.sha256
-          archive: false
-          if-no-files-found: error
-
-  macos:
-    name: macOS ${{ matrix.arch }} CPU and Metal
-    runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-            mach: arm64
-          - arch: x64
-            target: x86_64-apple-darwin
-            mach: x86_64
-    env:
-      TARGET: ${{ matrix.target }}
-      ARCH: ${{ matrix.arch }}
-      MACH: ${{ matrix.mach }}
-      MACOSX_DEPLOYMENT_TARGET: '12.0'
-    steps:
-      - name: Check out sources
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Build native CPU and Metal binaries
-        shell: bash
-        run: |
-          rustup target add "$TARGET"
-          cargo build --locked --release --target "$TARGET" --bin mfc-worker
-          cargo build --locked --release --target "$TARGET" --features metal-gpu --bin mfc-worker-metal
-          cargo test --locked --workspace --target "$TARGET" --features metal-gpu --no-run
-
-      - name: Run native tests and check Metal when available
-        shell: bash
-        run: |
-          if [[ "$(uname -m)" != "$MACH" ]]; then
-            echo "Cross-compiled for $MACH. Skipping execution on $(uname -m)."
-            exit 0
-          fi
           # Xcode 16 bundles the offline Metal compiler even on GPU-less runners.
           for xcode in /Applications/Xcode_16*.app; do
             if [[ -x "$xcode/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/metal" ]]; then
@@ -296,10 +138,44 @@ jobs:
             fi
           done
           xcrun -sdk macosx metal -std=macos-metal2.4 -c src/sha256.metal -o "$RUNNER_TEMP/search.air"
-          cargo test --locked --workspace --target "$TARGET" --features metal-gpu
+
+      - name: Test and build the selected desktop worker
+        if: matrix.system != 'android'
+        shell: bash
+        run: |
+          args=(--locked --target "$TARGET")
+          if [[ -n "$FEATURE" ]]; then args+=(--features "$FEATURE"); fi
+          test_args=()
+          if [[ "$RUNNER_OS" == macOS && "$ARCH" == x64 && "$(uname -m)" != x86_64 ]]; then
+            test_args+=(--no-run)
+          fi
+          cargo test --workspace --lib "${args[@]}" "${test_args[@]}"
+          cargo build --release "${args[@]}" --bin "$BIN"
+
+      - name: Verify architecture, help and executable version
+        if: matrix.system != 'android'
+        shell: bash
+        run: |
           bin="target/$TARGET/release"
-          "$bin/mfc-worker" -help
-          "$bin/mfc-worker-metal" -help
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            mach=arm64
+            if [[ "$ARCH" == x64 ]]; then mach=x86_64; fi
+            test "$(lipo -archs "$bin/$EXE")" = "$mach"
+            if [[ "$(uname -m)" != "$mach" ]]; then
+              echo "::notice::Cross-compiled for $mach. Skipping execution on $(uname -m)."
+              exit 0
+            fi
+          fi
+          if [[ "$RUNNER_OS" == Linux ]]; then unset LD_LIBRARY_PATH; fi
+          "$bin/$EXE" -help
+          test "$("$bin/$EXE" -version | tr -d '\r')" = "MFChain Worker ${MFC_WORKER_TAG:-development}"
+
+      - name: Check Metal hardware when available
+        if: matrix.backend == 'metal'
+        shell: bash
+        run: |
+          bin="target/$TARGET/release"
+          if [[ "$(uname -m)" != "$(lipo -archs "$bin/$EXE")" ]]; then exit 0; fi
           if "$bin/mfc-worker-metal" -list-devices >devices.log 2>&1; then
             cat devices.log
             "$bin/mfc-worker-metal" -self-test
@@ -310,118 +186,46 @@ jobs:
             echo "::notice::Runner has no Metal GPU. Hardware checks skipped."
           fi
 
-      - name: Verify architecture and package macOS workers
+      - name: Package executable and guide with checksum
         shell: bash
         run: |
-          for worker in mfc-worker mfc-worker-metal; do
-            binary="target/$TARGET/release/$worker"
-            test "$(lipo -archs "$binary")" = "$MACH"
-            archive="$worker-macos-$ARCH.zip"
-            zip -j "$archive" "$binary" docs/macos-quick-start.md
-            unzip -t "$archive"
-            shasum -a 256 "$archive" > "$archive.sha256"
-            shasum -a 256 -c "$archive.sha256"
-          done
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -B tools/worker_release.py package
+          else
+            python3 -B tools/worker_release.py package
+          fi
 
-      - name: Upload mfc-worker-macos-${{ matrix.arch }}.zip
+      - name: Upload ZIP and checksum
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: mfc-worker-macos-${{ matrix.arch }}.zip
-          archive: false
-          if-no-files-found: error
-
-      - name: Upload mfc-worker-macos-${{ matrix.arch }}.zip.sha256
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: mfc-worker-macos-${{ matrix.arch }}.zip.sha256
-          archive: false
-          if-no-files-found: error
-
-      - name: Upload mfc-worker-metal-macos-${{ matrix.arch }}.zip
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: mfc-worker-metal-macos-${{ matrix.arch }}.zip
-          archive: false
-          if-no-files-found: error
-
-      - name: Upload mfc-worker-metal-macos-${{ matrix.arch }}.zip.sha256
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: mfc-worker-metal-macos-${{ matrix.arch }}.zip.sha256
-          archive: false
+          name: ${{ matrix.channel }}
+          path: dist/
           if-no-files-found: error
 
   publish:
-    needs: [windows, linux, android, macos]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [plan, build]
+    if: "!cancelled() && needs.plan.outputs.publish == 'true'"
+    name: Publish ${{ matrix.tag }}
     runs-on: ubuntu-24.04
-    concurrency:
-      group: windows-release-${{ github.ref }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     permissions:
       contents: write
+    concurrency:
+      group: worker-release-${{ matrix.channel }}
     steps:
-      - name: Check out the annotated release tag
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ github.ref }}
-          fetch-tags: true
+          fetch-depth: 0
           persist-credentials: false
-
-      - name: Download worker release files
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: mfc-worker-*.zip*
-          path: release
-          merge-multiple: true
-          skip-decompress: true
-
-      - name: Publish GitHub Release
-        shell: bash
-        working-directory: release
+          name: ${{ matrix.channel }}
+          path: dist
+      - name: Verify and publish only this worker
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          archives=(
-            mfc-worker-windows-x64.zip
-            mfc-worker-amd-windows-x64.zip
-            mfc-worker-nvidia-windows-x64.zip
-            mfc-worker-linux-x64.zip
-            mfc-worker-amd-linux-x64.zip
-            mfc-worker-nvidia-linux-x64.zip
-            mfc-worker-macos-arm64.zip
-            mfc-worker-metal-macos-arm64.zip
-            mfc-worker-macos-x64.zip
-            mfc-worker-metal-macos-x64.zip
-            mfc-worker-android-arm64.zip
-          )
-          checksums=()
-          for archive in "${archives[@]}"; do
-            checksums+=("$archive.sha256")
-          done
-          sha256sum --check "${checksums[@]}"
-
-          if ! draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft); then
-            tag="refs/tags/$GITHUB_REF_NAME"
-            notes="$RUNNER_TEMP/worker-release-notes.md"
-            if [[ "$(git cat-file -t "$tag")" != tag ]]; then
-              echo 'Create an annotated release tag with release notes.' >&2
-              exit 1
-            fi
-            git for-each-ref --format='%(contents)' "$tag" > "$notes"
-            if ! grep -q '[^[:space:]]' "$notes"; then
-              echo 'Release notes must not be empty.' >&2
-              exit 1
-            fi
-            gh release create "$GITHUB_REF_NAME" --verify-tag \
-              --title "MFChain Worker $GITHUB_REF_NAME" --notes-file "$notes" --draft
-            draft=true
-          fi
-
-          if [[ "$draft" == true ]]; then
-            gh release upload "$GITHUB_REF_NAME" "${archives[@]}" "${checksums[@]}" --clobber
-            gh release edit "$GITHUB_REF_NAME" --draft=false
-          else
-            gh release download "$GITHUB_REF_NAME" --pattern 'mfc-worker-*.zip*' --dir published
-            (cd published && sha256sum --check "${checksums[@]}")
-          fi
+          MFC_WORKER_TAG: ${{ matrix.tag }}
+        run: python3 -B tools/worker_release.py publish

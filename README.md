@@ -8,7 +8,7 @@ For public pools, use `wss://POOL_DOMAIN/v1/work`, replacing `POOL_DOMAIN` with 
 
 ## Downloads
 
-Download the ZIP and the matching `.sha256` file from the **Assets** section of the release. Each archive in newer releases contains one worker and its quick-start guide. [GitHub Releases](https://github.com/lososeg/mfc-worker/releases)
+Each worker has its own version and release tag, such as `amd-windows-x64-v0.7.0`. Find the release for your hardware in [GitHub Releases](https://github.com/lososeg/mfc-worker/releases) and download both the ZIP and its matching `.sha256` file. Each ZIP contains one executable and its quick-start guide. Run the executable with `-version` or `--version` to check its build tag without connecting to a pool.
 
 | Worker | ZIP | Executable |
 |---|---|---|
@@ -24,7 +24,7 @@ Download the ZIP and the matching `.sha256` file from the **Assets** section of 
 | macOS Intel, Metal GPU | `mfc-worker-metal-macos-x64.zip` | `mfc-worker-metal` |
 | Android ARM64, CPU | `mfc-worker-android-arm64.zip` | `mfc-worker` |
 
-GitHub Actions publishes the archives and checksums when a version tag is pushed. Builds on `master` also upload artifacts to the workflow run page. [Build worker release archives](https://github.com/lososeg/mfc-worker/actions/workflows/windows-x64.yml)
+The last shared release is [v0.6.0](https://github.com/lososeg/mfc-worker/releases/tag/v0.6.0). Use a specific worker's tag for new downloads. Untagged builds identify themselves as `development`. See the [release log and publishing guide](docs/releases.md) and [GitHub Actions](https://github.com/lososeg/mfc-worker/actions/workflows/windows-x64.yml).
 
 ## Batch size and load
 

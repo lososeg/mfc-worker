@@ -67,8 +67,18 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const HEARTBEAT_PAYLOAD: &[u8] = b"mfc-worker";
 type PoolSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+fn worker_command(version: &str) -> Option<Vec<String>> {
+    let command: Vec<_> = env::args().skip(1).collect();
+    if args::version_requested(&command) {
+        println!("{version}");
+        return None;
+    }
+    Some(command)
+}
+
 pub async fn run_cpu() -> Result<()> {
-    let Some(arguments) = args::Arguments::parse(env::args().skip(1)).context("Run mfc-worker -help for usage")? else {
+    let Some(command) = worker_command(env!("MFC_CPU_VERSION")) else { return Ok(()) };
+    let Some(arguments) = args::Arguments::parse(command).context("Run mfc-worker -help for usage")? else {
         print!("{}", args::HELP);
         return Ok(());
     };
@@ -77,7 +87,7 @@ pub async fn run_cpu() -> Result<()> {
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 pub async fn run_metal() -> Result<()> {
-    let command: Vec<_> = env::args().skip(1).collect();
+    let Some(command) = worker_command(env!("MFC_METAL_VERSION")) else { return Ok(()) };
     if let [flag] = command.as_slice() {
         match flag.as_str() {
             "-list-devices" | "--list-devices" => return metal_gpu::list_devices(),
@@ -94,7 +104,7 @@ pub async fn run_metal() -> Result<()> {
 
 #[cfg(all(any(windows, target_os = "linux"), feature = "amd-opencl"))]
 pub async fn run_amd() -> Result<()> {
-    let command: Vec<_> = env::args().skip(1).collect();
+    let Some(command) = worker_command(env!("MFC_AMD_VERSION")) else { return Ok(()) };
     if let [flag] = command.as_slice() {
         match flag.as_str() {
             "-list-devices" | "--list-devices" => return amd::list_devices(),
@@ -115,7 +125,7 @@ pub async fn run_amd() -> Result<()> {
 
 #[cfg(all(feature = "nvidia-cuda", target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub async fn run_nvidia() -> Result<()> {
-    let command: Vec<_> = env::args().skip(1).collect();
+    let Some(command) = worker_command(env!("MFC_NVIDIA_VERSION")) else { return Ok(()) };
     if let [flag] = command.as_slice() {
         match flag.as_str() {
             "-list-devices" | "--list-devices" => return nvidia::list_devices(),
